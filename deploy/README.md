@@ -10,7 +10,7 @@
 ## 2. 在 fnOS 上启动服务
 
 1. 复制 `deploy/docker-compose.yml` 到 fnOS（如 `/vol1/1000/docker/mailmcp/docker-compose.yml`），镜像已预设为 `ghcr.io/fre0ddy1/agent-email-mcp:latest`。
-2. 生成固定加密主密钥（32 字节 Base64）并写入同目录 `.env` 文件：
+2. （可选）生成固定加密主密钥（32 字节 Base64）并写入同目录 `.env` 文件；`MAILMCP_PUBLIC_BASE_URL` 默认留空即可（自动沿用反代域名），`PUID`/`PGID` 默认 `1000:1000` 适配飞牛 NAS 宿主机挂载目录权限：
 
 ```bash
 cat <<EOF > .env

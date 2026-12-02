@@ -18,17 +18,18 @@ COPY --from=web-builder /src/web/dist ./web/dist
 ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/mailmcp ./cmd/mailmcp
 
-# Stage 3: Minimal Alpine runtime (non-root)
+# Stage 3: Minimal Alpine runtime (NAS-friendly PUID/PGID via su-exec)
 FROM alpine:3.20
-RUN apk add --no-cache ca-certificates tzdata \
-    && adduser -D -u 10001 -H mailmcp \
-    && mkdir -p /data \
-    && chown 10001:10001 /data
+RUN apk add --no-cache ca-certificates tzdata su-exec \
+    && mkdir -p /data
 
 COPY --from=go-builder /out/mailmcp /mailmcp
+COPY deploy/entrypoint.sh /entrypoint.sh
+RUN sed -i 's/\r$//' /entrypoint.sh && chmod 0755 /entrypoint.sh
 
-USER 10001:10001
-ENV MAILMCP_DATA_DIR=/data \
+ENV PUID=1000 \
+    PGID=1000 \
+    MAILMCP_DATA_DIR=/data \
     MAILMCP_MCP_ADDR=:8080 \
     MAILMCP_ADMIN_ADDR=:8081 \
     GOMEMLIMIT=96MiB \
@@ -40,5 +41,5 @@ EXPOSE 8080 8081
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/mailmcp", "healthcheck"]
 
-ENTRYPOINT ["/mailmcp"]
+ENTRYPOINT ["/entrypoint.sh"]
 CMD ["serve"]

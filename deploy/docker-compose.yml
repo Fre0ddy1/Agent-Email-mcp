@@ -7,6 +7,9 @@ services:
     mem_limit: 256m
     environment:
       TZ: Asia/Shanghai
+      # 飞牛 NAS 默认用户 UID/GID（启动时自动修正 /data 权限并降权运行）
+      PUID: "1000"
+      PGID: "1000"
       GOMEMLIMIT: 96MiB
       # 强烈建议通过 `openssl rand -base64 32` 生成固定主密钥；若留空则自动生成 /data/master.key
       # 备份 ./data 目录时请务必同时备份此密钥，否则加密存储的邮箱授权码将无法解密！
