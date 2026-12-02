@@ -202,7 +202,7 @@ func (p *Provider) Connect(ctx context.Context) (provider.Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &imapSession{client: c, cfg: p.cfg}, nil
+	return &imapSession{prov: p, client: c, cfg: p.cfg}, nil
 }
 
 // TestConnection verifies IMAP login + INBOX select (and checks SMTP dialability if configured).
@@ -502,21 +502,46 @@ func generateMessageID(fromAddr string) string {
 // ---------------- Session ----------------
 
 type imapSession struct {
-	mu        sync.Mutex
-	closeOnce sync.Once
-	client    *imapclient.Client
-	cfg       provider.AccountConfig
-	selected  string
-	readOnly  bool
+	mu       sync.Mutex
+	prov     *Provider
+	client   *imapclient.Client
+	cfg      provider.AccountConfig
+	selected string
+	readOnly bool
+	closed   bool
 }
 
 func (s *imapSession) Close() error {
-	var err error
-	s.closeOnce.Do(func() {
-		if s.client != nil {
-			err = s.client.Close()
-		}
-	})
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	cli := s.client
+	s.client = nil
+	s.mu.Unlock()
+	if cli != nil {
+		return cli.Close()
+	}
+	return nil
+}
+
+func (s *imapSession) reconnectLocked(ctx context.Context, folder string, readOnly bool) error {
+	if s.prov == nil {
+		return errors.New("imap reconnect unavailable")
+	}
+	if s.client != nil {
+		_ = s.client.Close()
+		s.client = nil
+	}
+	s.selected = ""
+	cli, err := s.prov.dialAndLogin(ctx, nil)
+	if err != nil {
+		return err
+	}
+	s.client = cli
+	_, err = s.ensureSelected(folder, readOnly)
 	return err
 }
 
@@ -605,7 +630,7 @@ func (s *imapSession) FolderStatus(_ context.Context, folder string) (provider.S
 	return st, nil
 }
 
-func (s *imapSession) FetchSince(_ context.Context, folder string, afterUID uint32, opt provider.FetchOpt) ([]provider.MessageMeta, error) {
+func (s *imapSession) FetchSince(ctx context.Context, folder string, afterUID uint32, opt provider.FetchOpt) ([]provider.MessageMeta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -620,10 +645,10 @@ func (s *imapSession) FetchSince(_ context.Context, folder string, afterUID uint
 	var uidSet imap.UIDSet
 	uidSet.AddRange(imap.UID(afterUID+1), 0) // 0 means "*"
 
-	return s.fetchUIDSet(folder, sel.UIDValidity, uidSet, afterUID, opt)
+	return s.fetchUIDSet(ctx, folder, sel.UIDValidity, uidSet, afterUID, opt)
 }
 
-func (s *imapSession) FetchRecent(_ context.Context, folder string, since time.Time, opt provider.FetchOpt) ([]provider.MessageMeta, error) {
+func (s *imapSession) FetchRecent(ctx context.Context, folder string, since time.Time, opt provider.FetchOpt) ([]provider.MessageMeta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -663,7 +688,7 @@ func (s *imapSession) FetchRecent(_ context.Context, folder string, since time.T
 		}
 		var set imap.UIDSet
 		set.AddNum(uids[start:end]...)
-		batch, err := s.fetchUIDSet(folder, sel.UIDValidity, set, 0, opt)
+		batch, err := s.fetchUIDSet(ctx, folder, sel.UIDValidity, set, 0, opt)
 		if err != nil {
 			return all, err
 		}
@@ -672,31 +697,56 @@ func (s *imapSession) FetchRecent(_ context.Context, folder string, since time.T
 	return all, nil
 }
 
-func (s *imapSession) fetchUIDSet(folder string, uidValidity uint32, uidSet imap.UIDSet, minExclusiveUID uint32, opt provider.FetchOpt) ([]provider.MessageMeta, error) {
+func (s *imapSession) fetchUIDSet(ctx context.Context, folder string, uidValidity uint32, uidSet imap.UIDSet, minExclusiveUID uint32, opt provider.FetchOpt) ([]provider.MessageMeta, error) {
 	maxSnippet := opt.MaxSnippetBytes
 	if maxSnippet <= 0 {
 		maxSnippet = mailparse.DefaultFTSMaxBytes
 	}
-	bodySec := &imap.FetchItemBodySection{
-		Peek: true,
-		Partial: &imap.SectionPartial{
-			Offset: 0,
-			Size:   int64(maxSnippet + 8192), // headers + up to 16KB text
-		},
+
+	// Avoid requesting IMAP ENVELOPE because Chinese mail servers (QQ/163/126) frequently
+	// emit non-RFC-compliant ENVELOPE S-expressions on malformed/spam mail that break strict
+	// imapwire parsing. Instead always fetch raw RFC 5322 headers/prefix as a binary literal
+	// and parse metadata tolerantly with mailparse.ParseRaw.
+	var bodySec *imap.FetchItemBodySection
+	if opt.IncludeSnippet {
+		bodySec = &imap.FetchItemBodySection{
+			Peek: true,
+			Partial: &imap.SectionPartial{
+				Offset: 0,
+				Size:   int64(maxSnippet + 8192), // headers + up to 16KB text
+			},
+		}
+	} else {
+		bodySec = &imap.FetchItemBodySection{
+			Specifier: imap.PartSpecifierHeader,
+			Peek:      true,
+		}
 	}
+
 	fetchOpts := &imap.FetchOptions{
 		UID:           true,
 		Flags:         true,
-		Envelope:      true,
 		InternalDate:  true,
 		RFC822Size:    true,
 		BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
-	}
-	if opt.IncludeSnippet {
-		fetchOpts.BodySection = []*imap.FetchItemBodySection{bodySec}
+		BodySection:   []*imap.FetchItemBodySection{bodySec},
 	}
 
 	bufs, err := s.client.Fetch(uidSet, fetchOpts).Collect()
+	if err != nil && strings.Contains(err.Error(), "imapwire:") {
+		// Fallback for servers emitting malformed BODYSTRUCTURE on poison/spam messages:
+		// reconnect (stream may be desynced) and retry with literal-only FETCH items.
+		if rerr := s.reconnectLocked(ctx, folder, true); rerr == nil {
+			fallbackOpts := &imap.FetchOptions{
+				UID:          true,
+				Flags:        true,
+				InternalDate: true,
+				RFC822Size:   true,
+				BodySection:  []*imap.FetchItemBodySection{bodySec},
+			}
+			bufs, err = s.client.Fetch(uidSet, fallbackOpts).Collect()
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("imap FETCH %s: %w", folder, err)
 	}
@@ -723,26 +773,6 @@ func buildMessageMeta(folder string, uidValidity uint32, buf *imapclient.FetchMe
 	for _, fl := range buf.Flags {
 		meta.Flags = append(meta.Flags, string(fl))
 	}
-	if buf.Envelope != nil {
-		env := buf.Envelope
-		meta.Subject = mailparse.DecodeHeader(env.Subject)
-		meta.MessageID = strings.TrimSpace(env.MessageID)
-		if len(env.InReplyTo) > 0 {
-			meta.InReplyTo = strings.TrimSpace(env.InReplyTo[0])
-		}
-		if !env.Date.IsZero() {
-			meta.Date = env.Date.UTC()
-		}
-		if len(env.From) > 0 {
-			meta.From = convertIMAPAddr(env.From[0])
-		}
-		for _, a := range env.To {
-			meta.To = append(meta.To, convertIMAPAddr(a))
-		}
-		for _, a := range env.Cc {
-			meta.Cc = append(meta.Cc, convertIMAPAddr(a))
-		}
-	}
 
 	if buf.BodyStructure != nil {
 		atts := extractAttachmentsFromBS(buf.BodyStructure, "")
@@ -758,14 +788,26 @@ func buildMessageMeta(folder string, uidValidity uint32, buf *imapclient.FetchMe
 				if pm.Meta.Subject != "" {
 					meta.Subject = pm.Meta.Subject
 				}
-				if pm.Meta.From.Address != "" {
-					meta.From = pm.Meta.From
+				if pm.Meta.MessageID != "" {
+					meta.MessageID = pm.Meta.MessageID
 				}
-				if len(pm.Meta.To) > 0 && len(meta.To) == 0 {
-					meta.To = pm.Meta.To
+				if pm.Meta.InReplyTo != "" {
+					meta.InReplyTo = pm.Meta.InReplyTo
 				}
 				if len(pm.Meta.References) > 0 {
 					meta.References = pm.Meta.References
+				}
+				if pm.Meta.From.Address != "" {
+					meta.From = pm.Meta.From
+				}
+				if len(pm.Meta.To) > 0 {
+					meta.To = pm.Meta.To
+				}
+				if len(pm.Meta.Cc) > 0 {
+					meta.Cc = pm.Meta.Cc
+				}
+				if !pm.Meta.Date.IsZero() {
+					meta.Date = pm.Meta.Date.UTC()
 				}
 				meta.Snippet = pm.Meta.Snippet
 				meta.BodyText = pm.Meta.BodyText
@@ -777,14 +819,6 @@ func buildMessageMeta(folder string, uidValidity uint32, buf *imapclient.FetchMe
 		}
 	}
 	return meta
-}
-
-func convertIMAPAddr(a imap.Address) provider.Address {
-	addr := a.Addr()
-	return provider.Address{
-		Name:    mailparse.DecodeHeader(a.Name),
-		Address: addr,
-	}
 }
 
 func extractAttachmentsFromBS(bs imap.BodyStructure, prefix string) []provider.AttachmentMeta {

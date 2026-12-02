@@ -41,10 +41,12 @@ type MockMailServer struct {
 	proxyLn            net.Listener
 	smtpSrv            *smtp.Server
 	smtpLn             net.Listener
-	requireID          bool
-	hideIdleInGreeting bool
-	delayGreetingMs    int
-	dropPreGreetingCmd bool
+	requireID            bool
+	hideIdleInGreeting   bool
+	delayGreetingMs      int
+	dropPreGreetingCmd   bool
+	corruptBodyStructure bool
+	rejectEnvelopeFetch  bool
 
 	mu      sync.Mutex
 	users   map[string]*imapmemserver.User
@@ -55,23 +57,27 @@ type MockMailServer struct {
 
 // MockOptions configures MockMailServer behavior.
 type MockOptions struct {
-	RequireID          bool // Enforce NetEase 163-style RFC 2971 ID before SELECT
-	HideIdleInGreeting bool // Omit IDLE/MOVE/UIDPLUS from initial greeting (mirrors QQ Mail / iCloud)
-	DelayGreetingMs    int  // Delay sending initial "* OK" greeting (mirrors QQ Mail ~500ms delay)
-	DropPreGreetingCmd bool // Silently discard any command sent before greeting (mirrors QQ Mail)
+	RequireID            bool // Enforce NetEase 163-style RFC 2971 ID before SELECT
+	HideIdleInGreeting   bool // Omit IDLE/MOVE/UIDPLUS from initial greeting (mirrors QQ Mail / iCloud)
+	DelayGreetingMs      int  // Delay sending initial "* OK" greeting (mirrors QQ Mail ~500ms delay)
+	DropPreGreetingCmd   bool // Silently discard any command sent before greeting (mirrors QQ Mail)
+	CorruptBodyStructure bool // Corrupt BODYSTRUCTURE in FETCH replies to test literal-only fallback
+	RejectEnvelopeFetch  bool // Reject any FETCH requesting ENVELOPE (mirrors QQ Mail malformed ENVELOPE)
 }
 
 // NewMockMailServer starts a local in-memory IMAP + SMTP server on ephemeral 127.0.0.1 ports.
 func NewMockMailServer(opts MockOptions) (*MockMailServer, error) {
 	mem := imapmemserver.New()
 	m := &MockMailServer{
-		mem:                mem,
-		requireID:          opts.RequireID,
-		hideIdleInGreeting: opts.HideIdleInGreeting,
-		delayGreetingMs:    opts.DelayGreetingMs,
-		dropPreGreetingCmd: opts.DropPreGreetingCmd,
-		users:              make(map[string]*imapmemserver.User),
-		conns:              make(map[net.Conn]struct{}),
+		mem:                  mem,
+		requireID:            opts.RequireID,
+		hideIdleInGreeting:   opts.HideIdleInGreeting,
+		delayGreetingMs:      opts.DelayGreetingMs,
+		dropPreGreetingCmd:   opts.DropPreGreetingCmd,
+		corruptBodyStructure: opts.CorruptBodyStructure,
+		rejectEnvelopeFetch:  opts.RejectEnvelopeFetch,
+		users:                make(map[string]*imapmemserver.User),
+		conns:                make(map[net.Conn]struct{}),
 	}
 
 	caps := imap.CapSet{
@@ -99,7 +105,7 @@ func NewMockMailServer(opts MockOptions) (*MockMailServer, error) {
 		_ = m.imapSrv.Serve(m.imapLn)
 	}()
 
-	if opts.RequireID || opts.HideIdleInGreeting || opts.DelayGreetingMs > 0 || opts.DropPreGreetingCmd {
+	if opts.RequireID || opts.HideIdleInGreeting || opts.DelayGreetingMs > 0 || opts.DropPreGreetingCmd || opts.CorruptBodyStructure || opts.RejectEnvelopeFetch {
 		pln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			_ = m.Close()
@@ -357,6 +363,9 @@ func (m *MockMailServer) handleIDProxyConn(clientConn net.Conn, upstreamAddr str
 					if m.requireID {
 						mod = injectIDCap(mod)
 					}
+					if m.corruptBodyStructure && strings.Contains(mod, "BODYSTRUCTURE (") {
+						mod = strings.Replace(mod, "BODYSTRUCTURE (", "BODYSTRUCTURE (broken a ", 1)
+					}
 					if werr := writeClient([]byte(mod)); werr != nil {
 						return
 					}
@@ -409,6 +418,13 @@ func (m *MockMailServer) handleIDProxyConn(clientConn net.Conn, upstreamAddr str
 			}
 			if m.requireID && (cmd == "SELECT" || cmd == "EXAMINE") && !idSeen {
 				resp := fmt.Sprintf("%s NO Unsafe Login: please send IMAP ID first\r\n", tag)
+				if werr := writeClient([]byte(resp)); werr != nil {
+					break
+				}
+				continue
+			}
+			if m.rejectEnvelopeFetch && (cmd == "FETCH" || cmd == "UID") && strings.Contains(strings.ToUpper(trimmed), "ENVELOPE") {
+				resp := fmt.Sprintf("* 1 FETCH (ENVELOPE (\"Mon\" \"subj\" ((\"x\" NIL \"a\" \"b\")a)))\r\n%s OK FETCH completed\r\n", tag)
 				if werr := writeClient([]byte(resp)); werr != nil {
 					break
 				}

@@ -264,3 +264,49 @@ func TestIMAPQQDelayedGreetingDropsPreGreetingLogin(t *testing.T) {
 		t.Fatalf("TestConnection failed on delayed-greeting QQ mock: %v", err)
 	}
 }
+
+func TestIMAPFetchAvoidsEnvelopeAndFallsBackOnCorruptBodyStructure(t *testing.T) {
+	// Mirror QQ Mail / 163 malformed ENVELOPE and corrupted BODYSTRUCTURE on spam/legacy emails.
+	srv, err := demo.NewMockMailServer(demo.MockOptions{
+		RejectEnvelopeFetch:  true,
+		CorruptBodyStructure: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	srv.AddUser("qq@qq.com", "authcode")
+	raw := demo.BuildSampleEmail("财务", "fin@corp.com", "qq@qq.com", "免 ENVELOPE 同步测试", "正文摘要正常提取", "inv.txt", "text/plain", []byte("ok"))
+	if err := srv.AppendRaw("qq@qq.com", "INBOX", raw); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := imapsmtp.New(srv.AccountConfig("qq-malformed", "qq@qq.com", "authcode", "qq"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := p.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	metas, err := sess.FetchSince(ctx, "INBOX", 0, provider.FetchOpt{IncludeSnippet: true})
+	if err != nil {
+		t.Fatalf("FetchSince failed despite literal fallback: %v", err)
+	}
+	if len(metas) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(metas))
+	}
+	m := metas[0]
+	if m.Subject != "免 ENVELOPE 同步测试" || m.From.Address != "fin@corp.com" || m.MessageID == "" {
+		t.Fatalf("metadata not parsed from raw literal: %+v", m)
+	}
+	if !strings.Contains(m.Snippet, "正文摘要正常提取") || !m.HasAttachments {
+		t.Fatalf("snippet/attachments missing after fallback: %+v", m)
+	}
+}
