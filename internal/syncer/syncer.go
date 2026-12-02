@@ -33,7 +33,7 @@ func defaultOptions() Options {
 		BackoffMin:       2 * time.Second,
 		BackoffMax:       5 * time.Minute,
 		AuthRetryDelay:   30 * time.Minute,
-		IdleFallbackPoll: 60 * time.Second,
+		IdleFallbackPoll: 30 * time.Second,
 		OpsIdleTimeout:   5 * time.Minute,
 		CleanupInterval:  24 * time.Hour,
 	}
@@ -320,12 +320,23 @@ type accountWorker struct {
 	opsLastUse time.Time
 	opsProv    provider.Provider
 
+	sessRefMu  sync.Mutex
+	activeSess provider.Session
+
 	statusMu   sync.Mutex
 	lastStatus string
 }
 
 func (w *accountWorker) stop() {
 	w.cancel()
+	// Immediately close any in-flight ops IMAP socket so ReloadAccount/RemoveAccount never blocks
+	// waiting for a stalled upstream read.
+	w.sessRefMu.Lock()
+	active := w.activeSess
+	w.sessRefMu.Unlock()
+	if active != nil {
+		_ = active.Close()
+	}
 	<-w.doneCh
 	w.closeOpsSession()
 }
@@ -335,6 +346,9 @@ func (w *accountWorker) closeOpsSession() {
 	sess := w.opsSess
 	w.opsSess = nil
 	w.opsMu.Unlock()
+	w.sessRefMu.Lock()
+	w.activeSess = nil
+	w.sessRefMu.Unlock()
 	if sess != nil {
 		_ = sess.Close()
 	}
@@ -361,6 +375,9 @@ func (w *accountWorker) withOpsSession(ctx context.Context, fn func(provider.Ses
 			return err
 		}
 		w.opsSess = sess
+		w.sessRefMu.Lock()
+		w.activeSess = sess
+		w.sessRefMu.Unlock()
 	}
 	w.opsLastUse = time.Now()
 	err := fn(w.opsSess)
@@ -368,6 +385,9 @@ func (w *accountWorker) withOpsSession(ctx context.Context, fn func(provider.Ses
 		// Drop session on error so next call establishes a fresh connection
 		_ = w.opsSess.Close()
 		w.opsSess = nil
+		w.sessRefMu.Lock()
+		w.activeSess = nil
+		w.sessRefMu.Unlock()
 	}
 	return err
 }

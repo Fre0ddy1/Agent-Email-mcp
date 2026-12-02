@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Fre0ddy1/Agent-Email-mcp/internal/provider"
@@ -42,6 +43,8 @@ type MockMailServer struct {
 	smtpLn             net.Listener
 	requireID          bool
 	hideIdleInGreeting bool
+	delayGreetingMs    int
+	dropPreGreetingCmd bool
 
 	mu      sync.Mutex
 	users   map[string]*imapmemserver.User
@@ -54,6 +57,8 @@ type MockMailServer struct {
 type MockOptions struct {
 	RequireID          bool // Enforce NetEase 163-style RFC 2971 ID before SELECT
 	HideIdleInGreeting bool // Omit IDLE/MOVE/UIDPLUS from initial greeting (mirrors QQ Mail / iCloud)
+	DelayGreetingMs    int  // Delay sending initial "* OK" greeting (mirrors QQ Mail ~500ms delay)
+	DropPreGreetingCmd bool // Silently discard any command sent before greeting (mirrors QQ Mail)
 }
 
 // NewMockMailServer starts a local in-memory IMAP + SMTP server on ephemeral 127.0.0.1 ports.
@@ -63,6 +68,8 @@ func NewMockMailServer(opts MockOptions) (*MockMailServer, error) {
 		mem:                mem,
 		requireID:          opts.RequireID,
 		hideIdleInGreeting: opts.HideIdleInGreeting,
+		delayGreetingMs:    opts.DelayGreetingMs,
+		dropPreGreetingCmd: opts.DropPreGreetingCmd,
 		users:              make(map[string]*imapmemserver.User),
 		conns:              make(map[net.Conn]struct{}),
 	}
@@ -92,7 +99,7 @@ func NewMockMailServer(opts MockOptions) (*MockMailServer, error) {
 		_ = m.imapSrv.Serve(m.imapLn)
 	}()
 
-	if opts.RequireID || opts.HideIdleInGreeting {
+	if opts.RequireID || opts.HideIdleInGreeting || opts.DelayGreetingMs > 0 || opts.DropPreGreetingCmd {
 		pln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			_ = m.Close()
@@ -321,6 +328,7 @@ func (m *MockMailServer) handleIDProxyConn(clientConn net.Conn, upstreamAddr str
 	}
 
 	// Server -> Client: adjust greeting/CAPABILITY lines according to mock options
+	var greetingSent atomic.Bool
 	doneS2C := make(chan struct{})
 	go func() {
 		defer close(doneS2C)
@@ -330,15 +338,28 @@ func (m *MockMailServer) handleIDProxyConn(clientConn net.Conn, upstreamAddr str
 			line, err := r.ReadString('\n')
 			if len(line) > 0 {
 				mod := line
-				if firstLine && m.hideIdleInGreeting && strings.HasPrefix(mod, "* OK ") {
-					// Mirror QQ Mail / iCloud: initial greeting omits IDLE/MOVE/UIDPLUS
-					mod = "* OK [CAPABILITY IMAP4rev1 ID AUTH=PLAIN] Mock Mail Ready\r\n"
-				} else if m.requireID {
-					mod = injectIDCap(mod)
-				}
-				firstLine = false
-				if werr := writeClient([]byte(mod)); werr != nil {
-					return
+				if firstLine {
+					if m.delayGreetingMs > 0 {
+						time.Sleep(time.Duration(m.delayGreetingMs) * time.Millisecond)
+					}
+					if m.hideIdleInGreeting && strings.HasPrefix(mod, "* OK ") {
+						// Mirror QQ Mail / iCloud: initial greeting omits IDLE/MOVE/UIDPLUS
+						mod = "* OK [CAPABILITY IMAP4rev1 ID AUTH=PLAIN] Mock Mail Ready\r\n"
+					} else if m.requireID {
+						mod = injectIDCap(mod)
+					}
+					firstLine = false
+					if werr := writeClient([]byte(mod)); werr != nil {
+						return
+					}
+					greetingSent.Store(true)
+				} else {
+					if m.requireID {
+						mod = injectIDCap(mod)
+					}
+					if werr := writeClient([]byte(mod)); werr != nil {
+						return
+					}
 				}
 			}
 			if err != nil {
@@ -356,6 +377,10 @@ func (m *MockMailServer) handleIDProxyConn(clientConn net.Conn, upstreamAddr str
 		line, err := cr.ReadString('\n')
 		if err != nil {
 			break
+		}
+		if m.dropPreGreetingCmd && !greetingSent.Load() {
+			// Mirror QQ Mail XMIMAP4Server: silently discard any command sent before "* OK" greeting
+			continue
 		}
 		trimmed := strings.TrimRight(line, "\r\n")
 

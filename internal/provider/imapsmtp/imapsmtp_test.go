@@ -237,3 +237,30 @@ func TestIMAPPostLoginCapabilityRefreshEnablesIDLE(t *testing.T) {
 		t.Fatalf("timed out waiting for IDLE EXISTS after post-login CAPABILITY refresh")
 	}
 }
+
+func TestIMAPQQDelayedGreetingDropsPreGreetingLogin(t *testing.T) {
+	// Mirror live imap.qq.com:993: greeting arrives after ~150ms, any command sent
+	// before greeting is silently discarded, and greeting omits IDLE/MOVE/UIDPLUS.
+	srv, err := demo.NewMockMailServer(demo.MockOptions{
+		HideIdleInGreeting: true,
+		DelayGreetingMs:    150,
+		DropPreGreetingCmd: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	srv.AddUser("qq@qq.com", "authcode")
+
+	// Positive check: imapsmtp waits for greeting, TestConnection succeeds cleanly within 2s
+	p, err := imapsmtp.New(srv.AccountConfig("qq-delayed", "qq@qq.com", "authcode", "qq"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := p.TestConnection(ctx); err != nil {
+		t.Fatalf("TestConnection failed on delayed-greeting QQ mock: %v", err)
+	}
+}

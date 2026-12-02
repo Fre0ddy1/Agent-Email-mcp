@@ -103,12 +103,38 @@ func (p *Provider) dialAndLogin(ctx context.Context, unilateral *imapclient.Unil
 		return nil, fmt.Errorf("imap dial %s: %w", addr, err)
 	}
 
+	// Ensure context cancellation or timeout interrupts WaitGreeting/Login/ID/Capability
+	// immediately by closing the underlying socket (go-imap/v2 Wait() calls do not accept ctx).
+	handshakeDone := make(chan struct{})
+	defer close(handshakeDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = c.Close()
+		case <-handshakeDone:
+		}
+	}()
+
+	// Wait for the server's initial "* OK" greeting BEFORE sending LOGIN.
+	// Servers like QQ Mail (XMIMAP4Server) take ~500ms to emit the greeting and
+	// silently discard any command sent before it, causing Login().Wait() to hang forever.
+	if err := c.WaitGreeting(); err != nil {
+		_ = c.Close()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("imap greeting timeout: %w", ctx.Err())
+		}
+		return nil, fmt.Errorf("imap greeting: %w", err)
+	}
+
 	user := p.cfg.Username
 	if user == "" {
 		user = p.cfg.Email
 	}
 	if err := c.Login(user, p.cfg.Password).Wait(); err != nil {
 		_ = c.Close()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("imap login timeout: %w", ctx.Err())
+		}
 		if isAuthError(err) {
 			return nil, fmt.Errorf("%w: %v", provider.ErrAuthFailed, err)
 		}
@@ -186,8 +212,22 @@ func (p *Provider) TestConnection(ctx context.Context) error {
 		return err
 	}
 	defer sess.Close()
-	if _, err := sess.FolderStatus(ctx, "INBOX"); err != nil {
-		return fmt.Errorf("imap INBOX status failed: %w", err)
+
+	statusDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = sess.Close()
+		case <-statusDone:
+		}
+	}()
+	_, statusErr := sess.FolderStatus(ctx, "INBOX")
+	close(statusDone)
+	if statusErr != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("imap INBOX status timeout: %w", ctx.Err())
+		}
+		return fmt.Errorf("imap INBOX status failed: %w", statusErr)
 	}
 	if p.cfg.SMTPHost != "" && p.cfg.SMTPPort > 0 {
 		addr := net.JoinHostPort(p.cfg.SMTPHost, fmt.Sprintf("%d", p.cfg.SMTPPort))
@@ -243,8 +283,21 @@ func (p *Provider) Watch(ctx context.Context, folder string, h provider.ChangeHa
 		return fmt.Errorf("%w (caps: %s)", provider.ErrIDLEUnsupported, formatCaps(caps))
 	}
 
-	if _, err := c.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
-		return fmt.Errorf("imap watch select %s: %w", folder, err)
+	selectDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = c.Close()
+		case <-selectDone:
+		}
+	}()
+	_, selErr := c.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait()
+	close(selectDone)
+	if selErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("imap watch select %s: %w", folder, selErr)
 	}
 
 	// Forward unilateral events to handler on a separate goroutine so IMAP reader is never blocked.
@@ -449,21 +502,21 @@ func generateMessageID(fromAddr string) string {
 // ---------------- Session ----------------
 
 type imapSession struct {
-	mu       sync.Mutex
-	client   *imapclient.Client
-	cfg      provider.AccountConfig
-	selected string
-	readOnly bool
+	mu        sync.Mutex
+	closeOnce sync.Once
+	client    *imapclient.Client
+	cfg       provider.AccountConfig
+	selected  string
+	readOnly  bool
 }
 
 func (s *imapSession) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.client == nil {
-		return nil
-	}
-	err := s.client.Close()
-	s.client = nil
+	var err error
+	s.closeOnce.Do(func() {
+		if s.client != nil {
+			err = s.client.Close()
+		}
+	})
 	return err
 }
 

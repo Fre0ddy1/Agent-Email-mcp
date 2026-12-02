@@ -109,6 +109,7 @@ const message = useMessage()
 const loading = ref(false)
 const saving = ref(false)
 const testingDraft = ref(false)
+const testingId = ref('')
 const accounts = ref<Account[]>([])
 const presets = ref<Preset[]>([])
 const showModal = ref(false)
@@ -253,6 +254,7 @@ async function saveAccount() {
 }
 
 async function testExisting(acc: Account) {
+  testingId.value = acc.id
   try {
     const res = await apiRequest<{ ok: boolean; error?: string }>(`/api/admin/accounts/${encodeURIComponent(acc.id)}/test`, {
       method: 'POST'
@@ -261,6 +263,8 @@ async function testExisting(acc: Account) {
     else message.error(`${acc.email} 连接失败：${res.error}`)
   } catch (e) {
     message.error(e instanceof Error ? e.message : '测试失败')
+  } finally {
+    testingId.value = ''
   }
 }
 
@@ -305,7 +309,17 @@ const columns: DataTableColumns<Account> = [
     render: (row) =>
       h(NSpace, { size: 8 }, {
         default: () => [
-          h(NButton, { size: 'small', secondary: true, onClick: () => testExisting(row) }, { default: () => '测试连接' }),
+          h(
+            NButton,
+            {
+              size: 'small',
+              secondary: true,
+              loading: testingId.value === row.id,
+              disabled: testingId.value !== '' && testingId.value !== row.id,
+              onClick: () => testExisting(row)
+            },
+            { default: () => '测试连接' }
+          ),
           h(NButton, { size: 'small', secondary: true, onClick: () => openEdit(row) }, { default: () => '编辑' }),
           h(NButton, { size: 'small', type: 'error', secondary: true, onClick: () => removeAccount(row) }, { default: () => '删除' })
         ]
