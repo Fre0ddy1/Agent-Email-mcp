@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -117,6 +118,7 @@ func (p *Provider) dialAndLogin(ctx context.Context, unilateral *imapclient.Unil
 	// Send RFC 2971 ID after login and before SELECT whenever server advertises ID
 	// (required by NetEase 163/126 to avoid "Unsafe Login").
 	caps := c.Caps()
+	idSent := false
 	if (caps != nil && caps.Has(imap.CapID)) || p.cfg.Preset == "163" || p.cfg.Preset == "126" {
 		if _, err := c.ID(&imap.IDData{
 			Name:    p.cfg.ClientName,
@@ -128,7 +130,23 @@ func (p *Provider) dialAndLogin(ctx context.Context, unilateral *imapclient.Unil
 				_ = c.Close()
 				return nil, fmt.Errorf("imap ID: %w", err)
 			}
+		} else {
+			idSent = true
 		}
+	}
+
+	// Refresh post-login capabilities (RFC 3501): servers like QQ Mail and iCloud
+	// omit IDLE/MOVE/UIDPLUS in their pre-login greeting, and go-imap/v2 does not
+	// automatically re-issue CAPABILITY after LOGIN.
+	if postCaps, err := c.Capability().Wait(); err == nil && postCaps != nil {
+		caps = postCaps
+	}
+	if !idSent && caps != nil && caps.Has(imap.CapID) {
+		_, _ = c.ID(&imap.IDData{
+			Name:    p.cfg.ClientName,
+			Version: p.cfg.ClientVersion,
+			Vendor:  "mailmcp",
+		}).Wait()
 	}
 
 	return c, nil
@@ -222,7 +240,7 @@ func (p *Provider) Watch(ctx context.Context, folder string, h provider.ChangeHa
 
 	caps := c.Caps()
 	if caps != nil && !caps.Has(imap.CapIdle) && !caps.Has(imap.CapIMAP4rev2) {
-		return provider.ErrIDLEUnsupported
+		return fmt.Errorf("%w (caps: %s)", provider.ErrIDLEUnsupported, formatCaps(caps))
 	}
 
 	if _, err := c.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
@@ -253,6 +271,7 @@ func (p *Provider) Watch(ctx context.Context, folder string, h provider.ChangeHa
 		refresh = 30 * time.Second
 	}
 
+	notifiedIdle := false
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -260,6 +279,13 @@ func (p *Provider) Watch(ctx context.Context, folder string, h provider.ChangeHa
 		idleCmd, err := c.Idle()
 		if err != nil {
 			return fmt.Errorf("imap IDLE start: %w", err)
+		}
+		if !notifiedIdle {
+			notifiedIdle = true
+			select {
+			case notifyCh <- provider.ChangeEvent{Kind: "idle_started", Folder: folder}:
+			default:
+			}
 		}
 
 		waitCh := make(chan error, 1)
@@ -1000,4 +1026,13 @@ func toIMAPFlags(flags []string) []imap.Flag {
 		out[i] = imap.Flag(f)
 	}
 	return out
+}
+
+func formatCaps(caps imap.CapSet) string {
+	names := make([]string, 0, len(caps))
+	for c := range caps {
+		names = append(names, string(c))
+	}
+	sort.Strings(names)
+	return strings.Join(names, " ")
 }

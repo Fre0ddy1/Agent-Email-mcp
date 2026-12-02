@@ -98,6 +98,14 @@ func TestIMAPIDLEAndFullOperations(t *testing.T) {
 
 	select {
 	case ev := <-gotEv:
+		if ev.Kind == "idle_started" {
+			// Wait for the actual EXISTS event
+			select {
+			case ev = <-gotEv:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for IDLE exists notification")
+			}
+		}
 		if ev.Kind != "exists" {
 			t.Fatalf("unexpected IDLE event: %+v", ev)
 		}
@@ -168,5 +176,64 @@ func TestIMAPIDLEAndFullOperations(t *testing.T) {
 	}
 	if len(srv.SentMessages()) != 1 {
 		t.Fatalf("expected 1 sent message in SMTP sink, got %d", len(srv.SentMessages()))
+	}
+}
+
+func TestIMAPPostLoginCapabilityRefreshEnablesIDLE(t *testing.T) {
+	// Mirror real QQ Mail / iCloud behavior: greeting omits IDLE/MOVE/UIDPLUS,
+	// full capabilities only appear when CAPABILITY is queried after login.
+	srv, err := demo.NewMockMailServer(demo.MockOptions{HideIdleInGreeting: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	srv.AddUser("qq@qq.com", "authcode")
+	p, err := imapsmtp.New(srv.AccountConfig("qq-real", "qq@qq.com", "authcode", "qq"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	watchCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	idleReady := make(chan struct{}, 1)
+	gotExists := make(chan struct{}, 1)
+	watchErrCh := make(chan error, 1)
+
+	go func() {
+		watchErrCh <- p.Watch(watchCtx, "INBOX", func(ev provider.ChangeEvent) {
+			if ev.Kind == "idle_started" {
+				select {
+				case idleReady <- struct{}{}:
+				default:
+				}
+			}
+			if ev.Kind == "exists" {
+				select {
+				case gotExists <- struct{}{}:
+				default:
+				}
+			}
+		})
+	}()
+
+	select {
+	case <-idleReady:
+	case err := <-watchErrCh:
+		t.Fatalf("Watch exited early (likely false ErrIDLEUnsupported): %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for IDLE to start")
+	}
+
+	raw := demo.BuildSampleEmail("QQTest", "s@example.com", "qq@qq.com", "QQ IDLE 测试", "实时到达", "", "", nil)
+	if err := srv.AppendRaw("qq@qq.com", "INBOX", raw); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-gotExists:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for IDLE EXISTS after post-login CAPABILITY refresh")
 	}
 }

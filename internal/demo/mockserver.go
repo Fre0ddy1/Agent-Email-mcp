@@ -34,13 +34,14 @@ type SentRecord struct {
 // MockMailServer runs an in-process IMAP (imapmemserver + optional 163 ID-required proxy)
 // and an in-process SMTP sink for tests and demo mode.
 type MockMailServer struct {
-	mem      *imapmemserver.Server
-	imapSrv  *imapserver.Server
-	imapLn   net.Listener
-	proxyLn  net.Listener
-	smtpSrv  *smtp.Server
-	smtpLn   net.Listener
-	requireID bool
+	mem                *imapmemserver.Server
+	imapSrv            *imapserver.Server
+	imapLn             net.Listener
+	proxyLn            net.Listener
+	smtpSrv            *smtp.Server
+	smtpLn             net.Listener
+	requireID          bool
+	hideIdleInGreeting bool
 
 	mu      sync.Mutex
 	users   map[string]*imapmemserver.User
@@ -51,17 +52,19 @@ type MockMailServer struct {
 
 // MockOptions configures MockMailServer behavior.
 type MockOptions struct {
-	RequireID bool // Enforce NetEase 163-style RFC 2971 ID before SELECT
+	RequireID          bool // Enforce NetEase 163-style RFC 2971 ID before SELECT
+	HideIdleInGreeting bool // Omit IDLE/MOVE/UIDPLUS from initial greeting (mirrors QQ Mail / iCloud)
 }
 
 // NewMockMailServer starts a local in-memory IMAP + SMTP server on ephemeral 127.0.0.1 ports.
 func NewMockMailServer(opts MockOptions) (*MockMailServer, error) {
 	mem := imapmemserver.New()
 	m := &MockMailServer{
-		mem:       mem,
-		requireID: opts.RequireID,
-		users:     make(map[string]*imapmemserver.User),
-		conns:     make(map[net.Conn]struct{}),
+		mem:                mem,
+		requireID:          opts.RequireID,
+		hideIdleInGreeting: opts.HideIdleInGreeting,
+		users:              make(map[string]*imapmemserver.User),
+		conns:              make(map[net.Conn]struct{}),
 	}
 
 	caps := imap.CapSet{
@@ -89,7 +92,7 @@ func NewMockMailServer(opts MockOptions) (*MockMailServer, error) {
 		_ = m.imapSrv.Serve(m.imapLn)
 	}()
 
-	if opts.RequireID {
+	if opts.RequireID || opts.HideIdleInGreeting {
 		pln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			_ = m.Close()
@@ -317,15 +320,23 @@ func (m *MockMailServer) handleIDProxyConn(clientConn net.Conn, upstreamAddr str
 		return err
 	}
 
-	// Server -> Client: inject "ID" capability into greeting and CAPABILITY responses
+	// Server -> Client: adjust greeting/CAPABILITY lines according to mock options
 	doneS2C := make(chan struct{})
 	go func() {
 		defer close(doneS2C)
 		r := bufio.NewReader(upConn)
+		firstLine := true
 		for {
 			line, err := r.ReadString('\n')
 			if len(line) > 0 {
-				mod := injectIDCap(line)
+				mod := line
+				if firstLine && m.hideIdleInGreeting && strings.HasPrefix(mod, "* OK ") {
+					// Mirror QQ Mail / iCloud: initial greeting omits IDLE/MOVE/UIDPLUS
+					mod = "* OK [CAPABILITY IMAP4rev1 ID AUTH=PLAIN] Mock Mail Ready\r\n"
+				} else if m.requireID {
+					mod = injectIDCap(mod)
+				}
+				firstLine = false
 				if werr := writeClient([]byte(mod)); werr != nil {
 					return
 				}
@@ -336,7 +347,7 @@ func (m *MockMailServer) handleIDProxyConn(clientConn net.Conn, upstreamAddr str
 		}
 	}()
 
-	// Client -> Server: inspect command lines; answer ID locally; block SELECT/EXAMINE until ID seen
+	// Client -> Server: inspect command lines; answer ID locally; optionally block SELECT/EXAMINE until ID seen
 	cr := bufio.NewReader(clientConn)
 	idSeen := false
 	inIdle := false
@@ -371,7 +382,7 @@ func (m *MockMailServer) handleIDProxyConn(clientConn net.Conn, upstreamAddr str
 				}
 				continue
 			}
-			if (cmd == "SELECT" || cmd == "EXAMINE") && !idSeen {
+			if m.requireID && (cmd == "SELECT" || cmd == "EXAMINE") && !idSeen {
 				resp := fmt.Sprintf("%s NO Unsafe Login: please send IMAP ID first\r\n", tag)
 				if werr := writeClient([]byte(resp)); werr != nil {
 					break

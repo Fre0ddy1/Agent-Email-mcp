@@ -459,11 +459,14 @@ func (w *accountWorker) run() {
 
 		// Sync succeeded; reset backoff
 		backoff = w.mgr.opts.BackoffMin
-		w.setStatus("idle", "", true)
+		w.setStatus("connected", "", true)
 
 		// Step 2: Watch INBOX with IDLE
 		watchErr := prov.Watch(w.ctx, "INBOX", func(ev provider.ChangeEvent) {
-			if ev.Kind == "exists" || ev.Kind == "flags" {
+			switch ev.Kind {
+			case "idle_started":
+				w.setStatus("idle", "", true)
+			case "exists", "flags":
 				w.kickInboxSync()
 			}
 		})
@@ -471,7 +474,7 @@ func (w *accountWorker) run() {
 			return
 		}
 		if errors.Is(watchErr, provider.ErrIDLEUnsupported) {
-			w.mgr.logger.Info("syncer: server lacks IDLE, falling back to polling", "account", w.acc.ID)
+			w.mgr.logger.Info("syncer: server lacks IDLE, falling back to polling", "account", w.acc.ID, "detail", watchErr.Error())
 			w.setStatus("polling", "", true)
 			w.pollInboxFallback()
 			continue
