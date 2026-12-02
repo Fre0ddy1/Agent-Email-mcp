@@ -11,11 +11,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/OWNER/mailmcp/internal/config"
-	"github.com/OWNER/mailmcp/internal/events"
-	"github.com/OWNER/mailmcp/internal/provider"
-	"github.com/OWNER/mailmcp/internal/secret"
-	"github.com/OWNER/mailmcp/internal/store"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/config"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/events"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/provider"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/secret"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/store"
 )
 
 // Options tunes supervisor timings (defaults are production-ready; tests can shorten intervals).

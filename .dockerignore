@@ -1,0 +1,11 @@
+.git
+.github
+web/node_modules
+.demo-data
+data
+*.exe
+mailmcp
+*.db
+*.db-wal
+*.db-shm
+master.key

@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/OWNER/mailmcp/internal/events"
-	"github.com/OWNER/mailmcp/internal/store"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/events"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/store"
 	"gopkg.in/yaml.v3"
 )
 

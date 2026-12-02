@@ -1,7 +1,7 @@
 services:
   mailmcp:
-    # 将 OWNER 替换为你的 GitHub 用户名或组织名（全小写）
-    image: ghcr.io/OWNER/mailmcp:latest
+    # 由 GitHub Actions 自动构建并推送的多架构镜像（linux/amd64, linux/arm64）
+    image: ghcr.io/fre0ddy1/agent-email-mcp:latest
     container_name: mailmcp
     restart: unless-stopped
     mem_limit: 256m

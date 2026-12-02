@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/OWNER/mailmcp/internal/provider"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/provider"
 )
 
 // FormatMessageID encodes an integer rowid to an opaque external message ID ("m_<id>").

@@ -3,8 +3,8 @@ package rules
 import (
 	"testing"
 
-	"github.com/OWNER/mailmcp/internal/events"
-	"github.com/OWNER/mailmcp/internal/provider"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/events"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/provider"
 )
 
 func TestRulesDropRouteStopOrder(t *testing.T) {

@@ -17,10 +17,10 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/OWNER/mailmcp/internal/events"
-	"github.com/OWNER/mailmcp/internal/rules"
-	"github.com/OWNER/mailmcp/internal/secret"
-	"github.com/OWNER/mailmcp/internal/store"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/events"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/rules"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/secret"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/store"
 )
 
 // DefaultBackoffs defines the exponential retry schedule capped at 6h across up to 12 attempts.

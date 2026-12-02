@@ -9,7 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/OWNER/mailmcp/internal/provider"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/provider"
 	"github.com/emersion/go-message"
 	"github.com/emersion/go-message/charset"
 	"github.com/k3a/html2text"

@@ -7,9 +7,9 @@ import (
 	"math/rand/v2"
 	"time"
 
-	"github.com/OWNER/mailmcp/internal/policy"
-	"github.com/OWNER/mailmcp/internal/secret"
-	"github.com/OWNER/mailmcp/internal/store"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/policy"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/secret"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/store"
 )
 
 const (

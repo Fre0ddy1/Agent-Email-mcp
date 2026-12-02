@@ -1,4 +1,4 @@
-module github.com/OWNER/mailmcp
+module github.com/Fre0ddy1/Agent-Email-mcp
 
 go 1.27.4
 

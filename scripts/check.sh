@@ -22,14 +22,14 @@ echo "==> [5/7] Building web bundle..."
 npm --prefix web run build
 
 echo "==> [6/7] Running go vet & staticcheck..."
-go vet ./...
-go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+go vet ./cmd/... ./internal/... ./web
+go run honnef.co/go/tools/cmd/staticcheck@latest ./cmd/... ./internal/... ./web
 
 echo "==> [7/7] Running go test & go build..."
 if [ "$(uname -s)" = "Linux" ]; then
-  go test -race ./... -count=1
+  go test -race ./cmd/... ./internal/... ./web -count=1
 else
-  go test ./... -count=1
+  go test ./cmd/... ./internal/... ./web -count=1
 fi
 go build ./cmd/mailmcp
 

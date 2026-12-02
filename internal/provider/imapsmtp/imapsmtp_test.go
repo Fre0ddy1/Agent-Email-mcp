@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/OWNER/mailmcp/internal/demo"
-	"github.com/OWNER/mailmcp/internal/provider"
-	"github.com/OWNER/mailmcp/internal/provider/imapsmtp"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/demo"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/provider"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/provider/imapsmtp"
 	"github.com/emersion/go-imap/v2/imapclient"
 )
 

@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/OWNER/mailmcp/internal/mailparse"
-	"github.com/OWNER/mailmcp/internal/provider"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/mailparse"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/provider"
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 	mail "github.com/wneessen/go-mail"

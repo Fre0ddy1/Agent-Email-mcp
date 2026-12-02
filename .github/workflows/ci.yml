@@ -33,7 +33,7 @@ jobs:
 
       - name: Go vet, staticcheck, race tests, build
         run: |
-          go vet ./...
-          go run honnef.co/go/tools/cmd/staticcheck@latest ./...
-          go test -race -count=1 ./...
+          go vet ./cmd/... ./internal/... ./web
+          go run honnef.co/go/tools/cmd/staticcheck@latest ./cmd/... ./internal/... ./web
+          go test -race -count=1 ./cmd/... ./internal/... ./web
           CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" ./cmd/mailmcp

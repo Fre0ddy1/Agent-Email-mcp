@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/OWNER/mailmcp/internal/provider"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/provider"
 	_ "modernc.org/sqlite"
 )
 

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/OWNER/mailmcp/internal/mcpserver"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/mcpserver"
 )
 
 func TestSkillDocInSync(t *testing.T) {

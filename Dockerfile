@@ -1,3 +1,5 @@
+ARG GO_VERSION=1.27
+
 # Stage 1: Build Vue 3 Admin UI
 FROM node:22-alpine AS web-builder
 WORKDIR /src/web
@@ -7,7 +9,6 @@ COPY web/ ./
 RUN npm run build
 
 # Stage 2: Build static Go single binary (CGO_ENABLED=0)
-ARG GO_VERSION=1.27
 FROM golang:${GO_VERSION}-alpine AS go-builder
 WORKDIR /src
 COPY go.mod go.sum ./

@@ -2,14 +2,14 @@
 
 ## 1. 准备工作
 
-1. 将本仓库推送到你的 GitHub 仓库（如 `github.com/<你的用户名>/mailmcp`）。
-2. GitHub Actions（`.github/workflows/release.yml`）会自动构建 `linux/amd64` 与 `linux/arm64` 双架构镜像并推送至 `ghcr.io/<你的用户名>/mailmcp:latest`。
+1. 仓库地址：`https://github.com/Fre0ddy1/Agent-Email-mcp`。
+2. 推送到 `main` 分支或打 `v*` 标签后，GitHub Actions（`.github/workflows/release.yml`）会自动构建 `linux/amd64` 与 `linux/arm64` 双架构镜像并推送至 `ghcr.io/fre0ddy1/agent-email-mcp:latest`。
    - 如仓库为私有，在 fnOS 上拉取镜像前需先执行 `docker login ghcr.io`（使用带 `read:packages` 权限的 GitHub PAT）。
    - 或在 GitHub Package 设置中将该镜像设为 Public。
 
 ## 2. 在 fnOS 上启动服务
 
-1. 复制 `deploy/docker-compose.yml` 到 fnOS（如 `/vol1/1000/docker/mailmcp/docker-compose.yml`），将 `OWNER` 改为你的 GitHub 用户名（全小写）。
+1. 复制 `deploy/docker-compose.yml` 到 fnOS（如 `/vol1/1000/docker/mailmcp/docker-compose.yml`），镜像已预设为 `ghcr.io/fre0ddy1/agent-email-mcp:latest`。
 2. 生成固定加密主密钥（32 字节 Base64）并写入同目录 `.env` 文件：
 
 ```bash

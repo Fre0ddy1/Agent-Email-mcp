@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/OWNER/mailmcp/internal/store"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/store"
 )
 
 // Error codes returned to MCP clients.

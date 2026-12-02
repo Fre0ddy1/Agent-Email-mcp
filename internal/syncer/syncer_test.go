@@ -13,13 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/OWNER/mailmcp/internal/demo"
-	"github.com/OWNER/mailmcp/internal/events"
-	"github.com/OWNER/mailmcp/internal/notify"
-	_ "github.com/OWNER/mailmcp/internal/provider/imapsmtp"
-	"github.com/OWNER/mailmcp/internal/secret"
-	"github.com/OWNER/mailmcp/internal/store"
-	"github.com/OWNER/mailmcp/internal/syncer"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/demo"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/events"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/notify"
+	_ "github.com/Fre0ddy1/Agent-Email-mcp/internal/provider/imapsmtp"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/secret"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/store"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/syncer"
 )
 
 func setupTestEnv(t *testing.T, opts demo.MockOptions) (*demo.MockMailServer, *store.Store, *secret.Sealer, *events.Bus) {

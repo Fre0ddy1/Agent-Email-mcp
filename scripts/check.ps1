@@ -38,14 +38,14 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "==> [6/7] Running go vet & staticcheck..." -ForegroundColor Cyan
-    go vet ./...
+    go vet ./cmd/... ./internal/... ./web
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+    go run honnef.co/go/tools/cmd/staticcheck@latest ./cmd/... ./internal/... ./web
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "==> [7/7] Running go test & go build..." -ForegroundColor Cyan
-    go test ./... -count=1
+    go test ./cmd/... ./internal/... ./web -count=1
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     go build -o mailmcp.exe ./cmd/mailmcp

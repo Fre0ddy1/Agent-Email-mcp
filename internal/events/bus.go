@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/OWNER/mailmcp/internal/provider"
-	"github.com/OWNER/mailmcp/internal/store"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/provider"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/store"
 )
 
 const (
