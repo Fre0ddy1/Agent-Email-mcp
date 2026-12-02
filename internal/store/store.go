@@ -209,7 +209,25 @@ func (s *Store) ListAccounts(ctx context.Context) ([]Account, error) {
 		}
 		out = append(out, a)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	counts := map[string]int{}
+	cRows, err := s.db.QueryContext(ctx, `SELECT account_id, COUNT(*) FROM messages GROUP BY account_id`)
+	if err == nil {
+		defer cRows.Close()
+		for cRows.Next() {
+			var id string
+			var cnt int
+			if cRows.Scan(&id, &cnt) == nil {
+				counts[id] = cnt
+			}
+		}
+	}
+	for i := range out {
+		out[i].MessageCount = counts[out[i].ID]
+	}
+	return out, nil
 }
 
 func (s *Store) DeleteAccount(ctx context.Context, id string) error {

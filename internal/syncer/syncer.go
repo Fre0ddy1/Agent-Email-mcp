@@ -555,6 +555,8 @@ func (w *accountWorker) pollInboxFallback() {
 					return
 				}
 				w.mgr.logger.Warn("syncer: INBOX fallback poll error", "account", w.acc.ID, "err", err)
+			} else {
+				_ = w.mgr.store.UpdateAccountStatus(w.ctx, w.acc.ID, "polling", "", true)
 			}
 		}
 	}
@@ -706,6 +708,10 @@ func (w *accountWorker) syncFolder(ctx context.Context, folderName string, force
 		if status.UIDNext > 1 && status.UIDNext-1 > maxUID {
 			maxUID = status.UIDNext - 1
 		}
+		w.mgr.logger.Info("syncer: folder baseline completed",
+			"account", w.acc.ID, "folder", folderName,
+			"server_messages", status.NumMessages, "indexed", len(metas),
+			"uidvalidity", status.UIDValidity, "last_uid", maxUID, "uidnext", status.UIDNext)
 		return w.mgr.store.UpdateFolderSyncState(ctx, folderRec.ID, status.UIDValidity, maxUID, status.UIDNext, status.NumMessages, status.NumUnseen, true)
 	}
 
@@ -724,6 +730,7 @@ func (w *accountWorker) syncFolder(ctx context.Context, folderName string, force
 	}
 
 	maxUID := folderRec.LastUID
+	insertedCount := 0
 	for _, meta := range metas {
 		msgID, inserted, err := w.mgr.store.UpsertMessage(ctx, w.acc.ID, folderRec.ID, meta)
 		if err != nil {
@@ -736,7 +743,14 @@ func (w *accountWorker) syncFolder(ctx context.Context, folderName string, force
 		if !inserted {
 			continue
 		}
+		insertedCount++
 		w.emitMailReceived(ctx, folderRec.ID, msgID, meta)
+	}
+	if insertedCount > 0 {
+		w.mgr.logger.Info("syncer: new messages synced",
+			"account", w.acc.ID, "folder", folderName,
+			"fetched", len(metas), "inserted", insertedCount,
+			"last_uid", maxUID, "uidnext", status.UIDNext)
 	}
 	if status.UIDNext > 1 && status.UIDNext-1 > maxUID {
 		maxUID = status.UIDNext - 1

@@ -69,6 +69,7 @@ type Account struct {
 	Status             string   `json:"status"`
 	LastError          string   `json:"last_error"`
 	LastSyncAt         string   `json:"last_sync_at"`
+	MessageCount       int      `json:"message_count"`
 	CreatedAt          string   `json:"created_at"`
 	UpdatedAt          string   `json:"updated_at"`
 }

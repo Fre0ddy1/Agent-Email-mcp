@@ -59,7 +59,7 @@
             {{ acc.last_error }}
           </div>
           <div v-else style="font-size: 12px; color: #6b7280">
-            最近同步：{{ acc.last_sync_at ? formatTime(acc.last_sync_at) : '等待首次同步' }}
+            已索引 {{ acc.message_count ?? 0 }} 封 · 最近同步：{{ acc.last_sync_at ? formatTime(acc.last_sync_at) : '等待首次同步' }}
           </div>
         </n-card>
       </div>

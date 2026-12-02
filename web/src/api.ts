@@ -23,6 +23,7 @@ export interface Account {
   status: string
   last_error: string
   last_sync_at: string
+  message_count?: number
 }
 
 export interface Preset {

@@ -608,6 +608,24 @@ func (s *imapSession) FolderStatus(_ context.Context, folder string) (provider.S
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// RFC 3501 §6.3.10 warns against issuing STATUS on the currently selected mailbox;
+	// Coremail (NetEase 126/163) can return stale counts/UIDNEXT on a selected folder.
+	// Use NOOP + fresh ReadOnly SELECT to obtain up-to-date snapshot counters.
+	if strings.EqualFold(s.selected, folder) {
+		_ = s.client.Noop().Wait()
+		sel, err := s.client.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait()
+		if err != nil {
+			return provider.Status{}, fmt.Errorf("imap SELECT status %s: %w", folder, err)
+		}
+		s.selected = folder
+		s.readOnly = true
+		return provider.Status{
+			UIDValidity: sel.UIDValidity,
+			UIDNext:     uint32(sel.UIDNext),
+			NumMessages: sel.NumMessages,
+		}, nil
+	}
+
 	data, err := s.client.Status(folder, &imap.StatusOptions{
 		NumMessages: true,
 		NumUnseen:   true,
@@ -664,11 +682,22 @@ func (s *imapSession) FetchRecent(ctx context.Context, folder string, since time
 	if !since.IsZero() {
 		criteria.Since = since
 	}
+	var uids []imap.UID
 	searchData, err := s.client.UIDSearch(criteria, nil).Wait()
-	if err != nil {
-		return nil, fmt.Errorf("imap UID SEARCH %s: %w", folder, err)
+	if err == nil {
+		uids = searchData.AllUIDs()
 	}
-	uids := searchData.AllUIDs()
+	// Fallback: if UID SEARCH SINCE returned 0 (or errored on Coremail) while mailbox has messages,
+	// fetch the latest 50 messages by sequence number so the mailbox is never left empty.
+	if len(uids) == 0 && sel.NumMessages > 0 {
+		startSeq := uint32(1)
+		if sel.NumMessages > 50 {
+			startSeq = sel.NumMessages - 49
+		}
+		var seqSet imap.SeqSet
+		seqSet.AddRange(startSeq, sel.NumMessages)
+		return s.fetchNumSet(ctx, folder, sel.UIDValidity, seqSet, 0, opt)
+	}
 	if len(uids) == 0 {
 		return nil, nil
 	}
@@ -688,7 +717,7 @@ func (s *imapSession) FetchRecent(ctx context.Context, folder string, since time
 		}
 		var set imap.UIDSet
 		set.AddNum(uids[start:end]...)
-		batch, err := s.fetchUIDSet(ctx, folder, sel.UIDValidity, set, 0, opt)
+		batch, err := s.fetchNumSet(ctx, folder, sel.UIDValidity, set, 0, opt)
 		if err != nil {
 			return all, err
 		}
@@ -698,6 +727,10 @@ func (s *imapSession) FetchRecent(ctx context.Context, folder string, since time
 }
 
 func (s *imapSession) fetchUIDSet(ctx context.Context, folder string, uidValidity uint32, uidSet imap.UIDSet, minExclusiveUID uint32, opt provider.FetchOpt) ([]provider.MessageMeta, error) {
+	return s.fetchNumSet(ctx, folder, uidValidity, uidSet, minExclusiveUID, opt)
+}
+
+func (s *imapSession) fetchNumSet(ctx context.Context, folder string, uidValidity uint32, numSet imap.NumSet, minExclusiveUID uint32, opt provider.FetchOpt) ([]provider.MessageMeta, error) {
 	maxSnippet := opt.MaxSnippetBytes
 	if maxSnippet <= 0 {
 		maxSnippet = mailparse.DefaultFTSMaxBytes
@@ -732,7 +765,7 @@ func (s *imapSession) fetchUIDSet(ctx context.Context, folder string, uidValidit
 		BodySection:   []*imap.FetchItemBodySection{bodySec},
 	}
 
-	bufs, err := s.client.Fetch(uidSet, fetchOpts).Collect()
+	bufs, err := s.client.Fetch(numSet, fetchOpts).Collect()
 	if err != nil && strings.Contains(err.Error(), "imapwire:") {
 		// Fallback for servers emitting malformed BODYSTRUCTURE on poison/spam messages:
 		// reconnect (stream may be desynced) and retry with literal-only FETCH items.
@@ -744,7 +777,7 @@ func (s *imapSession) fetchUIDSet(ctx context.Context, folder string, uidValidit
 				RFC822Size:   true,
 				BodySection:  []*imap.FetchItemBodySection{bodySec},
 			}
-			bufs, err = s.client.Fetch(uidSet, fallbackOpts).Collect()
+			bufs, err = s.client.Fetch(numSet, fallbackOpts).Collect()
 		}
 	}
 	if err != nil {
