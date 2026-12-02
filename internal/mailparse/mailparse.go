@@ -6,7 +6,11 @@ import (
 	"io"
 	"mime"
 	"net/mail"
+	"net/url"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Fre0ddy1/Agent-Email-mcp/internal/provider"
@@ -162,7 +166,7 @@ func ParseRaw(raw []byte) (*provider.ParsedMessage, map[string][]byte, error) {
 	pm.Meta.To = parseAddressList(h.Get("To"))
 	pm.Meta.Cc = parseAddressList(h.Get("Cc"))
 	if dateStr := h.Get("Date"); dateStr != "" {
-		if dt, err := mail.ParseDate(dateStr); err == nil {
+		if dt, ok := parseDateFlexible(dateStr); ok {
 			pm.Meta.Date = dt.UTC()
 		}
 	}
@@ -216,15 +220,10 @@ func walkEntity(ent *message.Entity, partPrefix string, pm *provider.ParsedMessa
 	disp, dispParams, _ := ent.Header.ContentDisposition()
 	disp = strings.ToLower(disp)
 
-	filename := ""
-	if fn := dispParams["filename"]; fn != "" {
-		filename = DecodeHeader(fn)
-	} else if fn := params["name"]; fn != "" {
-		filename = DecodeHeader(fn)
-	}
+	filename := extractFilename(ent.Header, dispParams, params)
 
 	bodyBytes, err := io.ReadAll(ent.Body)
-	if err != nil {
+	if err != nil && len(bodyBytes) == 0 {
 		return
 	}
 
@@ -283,12 +282,167 @@ func walkEntity(ent *message.Entity, partPrefix string, pm *provider.ParsedMessa
 }
 
 func ensureUTF8(cs string, b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
 	// go-message already decodes registered charsets in ent.Body;
-	// if bytes are valid UTF-8, return directly. Otherwise attempt charset decoding.
+	// if bytes are valid UTF-8, return directly.
 	if utf8.Valid(b) {
 		return string(b)
 	}
+	// Partial IMAP fetches (e.g. BODY.PEEK[]<0.24576>) can truncate a multi-byte UTF-8 rune
+	// at the very end of the slice. Trim up to 3 trailing incomplete bytes if the prefix is valid UTF-8.
+	if len(b) > 3 {
+		for trim := 1; trim <= 3 && trim < len(b); trim++ {
+			if utf8.Valid(b[:len(b)-trim]) {
+				return string(b[:len(b)-trim])
+			}
+		}
+	}
 	return DecodeCharset(cs, b)
+}
+
+// extractFilename resolves attachment filenames from Content-Disposition / Content-Type,
+// including RFC 2047 encoded words and RFC 2231 non-UTF8 parameters (e.g. filename*=GBK''%B7%A2%C6%B1.pdf)
+// that Go's stdlib mime.ParseMediaType silently drops.
+func extractFilename(h message.Header, dispParams, typeParams map[string]string) string {
+	if fn := dispParams["filename"]; fn != "" {
+		return ensureUTF8("", []byte(DecodeHeader(fn)))
+	}
+	if fn := parseRFC2231Param(h.Get("Content-Disposition"), "filename"); fn != "" {
+		return fn
+	}
+	if fn := typeParams["name"]; fn != "" {
+		return ensureUTF8("", []byte(DecodeHeader(fn)))
+	}
+	if fn := parseRFC2231Param(h.Get("Content-Type"), "name"); fn != "" {
+		return fn
+	}
+	return ""
+}
+
+func parseRFC2231Param(headerVal, paramName string) string {
+	if headerVal == "" {
+		return ""
+	}
+	target := strings.ToLower(paramName)
+	parts := strings.Split(headerVal, ";")
+
+	// Collect both single extended param (filename*=...) and continuation segments (filename*0*=..., filename*1*=...)
+	type seg struct {
+		idx int
+		val string
+		ext bool
+	}
+	var segs []seg
+	for _, rawPart := range parts[1:] {
+		eq := strings.IndexByte(rawPart, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(rawPart[:eq]))
+		v := strings.TrimSpace(rawPart[eq+1:])
+		v = strings.Trim(v, `"`)
+		if k == target+"*" {
+			return decodeRFC2231Value(v)
+		}
+		prefix := target + "*"
+		if strings.HasPrefix(k, prefix) {
+			rest := k[len(prefix):]
+			ext := strings.HasSuffix(rest, "*")
+			rest = strings.TrimSuffix(rest, "*")
+			if idx, err := strconv.Atoi(rest); err == nil {
+				segs = append(segs, seg{idx: idx, val: v, ext: ext})
+			}
+		}
+	}
+	if len(segs) == 0 {
+		return ""
+	}
+	sort.Slice(segs, func(i, j int) bool { return segs[i].idx < segs[j].idx })
+	var joined strings.Builder
+	anyExt := false
+	for _, s := range segs {
+		joined.WriteString(s.val)
+		if s.ext {
+			anyExt = true
+		}
+	}
+	if anyExt {
+		return decodeRFC2231Value(joined.String())
+	}
+	return ensureUTF8("", []byte(DecodeHeader(joined.String())))
+}
+
+func decodeRFC2231Value(v string) string {
+	q1 := strings.IndexByte(v, '\'')
+	if q1 < 0 {
+		if unesc, err := url.PathUnescape(v); err == nil {
+			return ensureUTF8("", []byte(unesc))
+		}
+		return v
+	}
+	q2 := strings.IndexByte(v[q1+1:], '\'')
+	if q2 < 0 {
+		return v
+	}
+	cs := strings.TrimSpace(v[:q1])
+	encoded := v[q1+1+q2+1:]
+	rawBytes, err := percentDecodeBytes(encoded)
+	if err != nil {
+		return DecodeHeader(encoded)
+	}
+	return DecodeCharset(cs, rawBytes)
+}
+
+func percentDecodeBytes(s string) ([]byte, error) {
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			v, err := strconv.ParseUint(s[i+1:i+3], 16, 8)
+			if err == nil {
+				out = append(out, byte(v))
+				i += 2
+				continue
+			}
+		}
+		out = append(out, s[i])
+	}
+	return out, nil
+}
+
+// parseDateFlexible parses RFC 5322 Date headers plus common non-standard Chinese/legacy formats.
+func parseDateFlexible(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if dt, err := mail.ParseDate(s); err == nil {
+		return dt, true
+	}
+	// Strip trailing parenthetical comment such as "(CST)" or "(GMT+08:00)"
+	clean := s
+	if idx := strings.IndexByte(clean, '('); idx > 0 {
+		clean = strings.TrimSpace(clean[:idx])
+	}
+	clean = strings.Join(strings.Fields(clean), " ")
+	layouts := []string{
+		"Mon, 2 Jan 2006 15:04:05 -0700",
+		"Mon, 02 Jan 2006 15:04:05 -0700",
+		"2 Jan 2006 15:04:05 -0700",
+		"Mon, 2 Jan 2006 15:04:05 MST",
+		"2006-01-02 15:04:05 -0700",
+		"2006-01-02 15:04:05",
+		"2006/01/02 15:04:05 -0700",
+		"2006/01/02 15:04:05",
+		time.RFC3339,
+	}
+	for _, layout := range layouts {
+		if dt, err := time.Parse(layout, clean); err == nil {
+			return dt, true
+		}
+	}
+	return time.Time{}, false
 }
 
 func parseAddressList(raw string) []provider.Address {
@@ -344,6 +498,11 @@ func parseFallbackStdlib(raw []byte, rawHeaders string) (*provider.ParsedMessage
 		pm.Meta.From = fromList[0]
 	}
 	pm.Meta.To = parseAddressList(msg.Header.Get("To"))
+	if dateStr := msg.Header.Get("Date"); dateStr != "" {
+		if dt, ok := parseDateFlexible(dateStr); ok {
+			pm.Meta.Date = dt.UTC()
+		}
+	}
 	pm.Meta.Snippet = MakeSnippet(pm.TextBody, DefaultSnippetRunes)
 	pm.Meta.BodyText = TruncateUTF8(pm.TextBody, DefaultFTSMaxBytes)
 	pm.Meta.Size = int64(len(raw))

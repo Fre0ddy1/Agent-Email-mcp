@@ -998,6 +998,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		"settings": map[string]int{
 			"index_days":            parseIntOr(all["index_days"], config.DefaultIndexDays),
 			"idle_refresh_seconds":  parseIntOr(all["idle_refresh_seconds"], config.DefaultIdleRefreshS),
+			"inbox_poll_seconds":    parseIntOr(all["inbox_poll_seconds"], config.DefaultInboxPollS),
 			"poll_interval_seconds": parseIntOr(all["poll_interval_seconds"], config.DefaultPollIntervalS),
 			"events_retention_days": parseIntOr(all["events_retention_days"], config.DefaultRetentionDays),
 		},
@@ -1008,6 +1009,7 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IndexDays           int `json:"index_days"`
 		IdleRefreshSeconds  int `json:"idle_refresh_seconds"`
+		InboxPollSeconds    int `json:"inbox_poll_seconds"`
 		PollIntervalSeconds int `json:"poll_interval_seconds"`
 		EventsRetentionDays int `json:"events_retention_days"`
 	}
@@ -1020,6 +1022,9 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.IdleRefreshSeconds >= 30 {
 		_ = s.store.SetSetting(r.Context(), "idle_refresh_seconds", strconv.Itoa(req.IdleRefreshSeconds))
+	}
+	if req.InboxPollSeconds >= 30 && req.InboxPollSeconds <= 600 {
+		_ = s.store.SetSetting(r.Context(), "inbox_poll_seconds", strconv.Itoa(req.InboxPollSeconds))
 	}
 	if req.PollIntervalSeconds >= 60 {
 		_ = s.store.SetSetting(r.Context(), "poll_interval_seconds", strconv.Itoa(req.PollIntervalSeconds))

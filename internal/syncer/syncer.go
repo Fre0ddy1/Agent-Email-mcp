@@ -33,7 +33,7 @@ func defaultOptions() Options {
 		BackoffMin:       2 * time.Second,
 		BackoffMax:       5 * time.Minute,
 		AuthRetryDelay:   30 * time.Minute,
-		IdleFallbackPoll: 30 * time.Second,
+		IdleFallbackPoll: 0, // 0 => dynamically read settings["inbox_poll_seconds"] (default 60s)
 		OpsIdleTimeout:   5 * time.Minute,
 		CleanupInterval:  24 * time.Hour,
 	}
@@ -261,6 +261,20 @@ func (m *Manager) retentionDays(ctx context.Context) int {
 		}
 	}
 	return config.DefaultRetentionDays
+}
+
+func (m *Manager) inboxPollInterval(ctx context.Context) time.Duration {
+	// Tests may inject a shorter custom IdleFallbackPoll directly via Options.
+	if m.opts.IdleFallbackPoll > 0 {
+		return m.opts.IdleFallbackPoll
+	}
+	sec := config.DefaultInboxPollS
+	if v, err := m.store.GetSetting(ctx, "inbox_poll_seconds"); err == nil {
+		if n, err := strconv.Atoi(v); err == nil && n >= 30 && n <= 600 {
+			sec = n
+		}
+	}
+	return time.Duration(sec) * time.Second
 }
 
 func (m *Manager) cleanupLoop(ctx context.Context) {
@@ -538,17 +552,14 @@ func (w *accountWorker) inboxSyncLoop() {
 }
 
 func (w *accountWorker) pollInboxFallback() {
-	interval := w.mgr.opts.IdleFallbackPoll
-	if interval < 30*time.Second {
-		interval = 30 * time.Second
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 	for {
+		interval := w.mgr.inboxPollInterval(w.ctx)
+		timer := time.NewTimer(interval)
 		select {
 		case <-w.ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			if err := w.syncFolder(w.ctx, "INBOX", false); err != nil {
 				if errors.Is(err, provider.ErrAuthFailed) {
 					w.setStatus("auth_error", err.Error(), false)
@@ -616,13 +627,16 @@ func (w *accountWorker) opsReaperLoop() {
 }
 
 func (w *accountWorker) initialAndCatchupSync(ctx context.Context) error {
-	// Refresh folder list
+	// Refresh folder list with bounded per-op timeout
 	var folders []provider.Folder
-	if err := w.withOpsSession(ctx, func(sess provider.Session) error {
-		var err error
-		folders, err = sess.ListFolders(ctx)
-		return err
-	}); err != nil {
+	listCtx, listCancel := context.WithTimeout(ctx, 30*time.Second)
+	err := w.withOpsSession(listCtx, func(sess provider.Session) error {
+		var lerr error
+		folders, lerr = sess.ListFolders(listCtx)
+		return lerr
+	})
+	listCancel()
+	if err != nil {
 		return err
 	}
 	for _, f := range folders {
@@ -660,11 +674,14 @@ func (w *accountWorker) syncFolder(ctx context.Context, folderName string, force
 	}
 
 	var status provider.Status
-	if err := w.withOpsSession(ctx, func(sess provider.Session) error {
+	statusCtx, statusCancel := context.WithTimeout(ctx, 25*time.Second)
+	err = w.withOpsSession(statusCtx, func(sess provider.Session) error {
 		var serr error
-		status, serr = sess.FolderStatus(ctx, folderName)
+		status, serr = sess.FolderStatus(statusCtx, folderName)
 		return serr
-	}); err != nil {
+	})
+	statusCancel()
+	if err != nil {
 		return err
 	}
 
@@ -683,17 +700,20 @@ func (w *accountWorker) syncFolder(ctx context.Context, folderName string, force
 	opt := provider.FetchOpt{
 		IncludeSnippet:  true,
 		MaxSnippetBytes: 16 * 1024,
-		BatchSize:       200,
+		BatchSize:       50,
 	}
 
 	if needBaseline {
 		since := time.Now().UTC().AddDate(0, 0, -w.mgr.indexDays(ctx))
 		var metas []provider.MessageMeta
-		if err := w.withOpsSession(ctx, func(sess provider.Session) error {
+		fetchCtx, fetchCancel := context.WithTimeout(ctx, 120*time.Second)
+		err := w.withOpsSession(fetchCtx, func(sess provider.Session) error {
 			var ferr error
-			metas, ferr = sess.FetchRecent(ctx, folderName, since, opt)
+			metas, ferr = sess.FetchRecent(fetchCtx, folderName, since, opt)
 			return ferr
-		}); err != nil {
+		})
+		fetchCancel()
+		if err != nil {
 			return err
 		}
 		maxUID := folderRec.LastUID
@@ -721,11 +741,14 @@ func (w *accountWorker) syncFolder(ctx context.Context, folderName string, force
 	}
 
 	var metas []provider.MessageMeta
-	if err := w.withOpsSession(ctx, func(sess provider.Session) error {
+	incCtx, incCancel := context.WithTimeout(ctx, 60*time.Second)
+	err = w.withOpsSession(incCtx, func(sess provider.Session) error {
 		var ferr error
-		metas, ferr = sess.FetchSince(ctx, folderName, folderRec.LastUID, opt)
+		metas, ferr = sess.FetchSince(incCtx, folderName, folderRec.LastUID, opt)
 		return ferr
-	}); err != nil {
+	})
+	incCancel()
+	if err != nil {
 		return err
 	}
 

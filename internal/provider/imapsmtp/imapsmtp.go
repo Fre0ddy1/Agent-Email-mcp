@@ -143,14 +143,16 @@ func (p *Provider) dialAndLogin(ctx context.Context, unilateral *imapclient.Unil
 
 	// Send RFC 2971 ID after login and before SELECT whenever server advertises ID
 	// (required by NetEase 163/126 to avoid "Unsafe Login").
+	idPayload := &imap.IDData{
+		Name:       p.cfg.ClientName,
+		Version:    p.cfg.ClientVersion,
+		Vendor:     "mailmcp",
+		SupportURL: "https://github.com/Fre0ddy1/Agent-Email-mcp",
+	}
 	caps := c.Caps()
 	idSent := false
 	if (caps != nil && caps.Has(imap.CapID)) || p.cfg.Preset == "163" || p.cfg.Preset == "126" {
-		if _, err := c.ID(&imap.IDData{
-			Name:    p.cfg.ClientName,
-			Version: p.cfg.ClientVersion,
-			Vendor:  "mailmcp",
-		}).Wait(); err != nil {
+		if _, err := c.ID(idPayload).Wait(); err != nil {
 			// Ignore only if server explicitly doesn't support ID when preset forced it
 			if caps != nil && caps.Has(imap.CapID) {
 				_ = c.Close()
@@ -168,11 +170,7 @@ func (p *Provider) dialAndLogin(ctx context.Context, unilateral *imapclient.Unil
 		caps = postCaps
 	}
 	if !idSent && caps != nil && caps.Has(imap.CapID) {
-		_, _ = c.ID(&imap.IDData{
-			Name:    p.cfg.ClientName,
-			Version: p.cfg.ClientVersion,
-			Vendor:  "mailmcp",
-		}).Wait()
+		_, _ = c.ID(idPayload).Wait()
 	}
 
 	return c, nil
@@ -182,13 +180,25 @@ func isAuthError(err error) bool {
 	if err == nil {
 		return false
 	}
+	msg := strings.ToLower(err.Error())
+	// Never classify transient server throttling / busy / temporary errors as permanent auth_error.
+	for _, transient := range []string{"unavailable", "busy", "try again", "too many", "frequency", "rate limit", "temporarily", "timeout", "overquota"} {
+		if strings.Contains(msg, transient) {
+			return false
+		}
+	}
 	var imapErr *imap.Error
 	if errors.As(err, &imapErr) {
+		switch imapErr.Code {
+		case imap.ResponseCodeUnavailable, imap.ResponseCodeOverQuota, imap.ResponseCodeTryCreate, imap.ResponseCodeServerBug:
+			return false
+		case imap.ResponseCodeAuthenticationFailed, imap.ResponseCodeAuthorizationFailed, imap.ResponseCodeExpired:
+			return true
+		}
 		if imapErr.Type == imap.StatusResponseTypeNo {
 			return true
 		}
 	}
-	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "auth") ||
 		strings.Contains(msg, "login") ||
 		strings.Contains(msg, "invalid credentials") ||
@@ -351,7 +361,11 @@ func (p *Provider) Watch(ctx context.Context, folder string, h provider.ChangeHa
 		case <-ctx.Done():
 			timer.Stop()
 			_ = idleCmd.Close()
-			<-waitCh
+			select {
+			case <-waitCh:
+			case <-time.After(5 * time.Second):
+				_ = c.Close()
+			}
 			return ctx.Err()
 		case werr := <-waitCh:
 			timer.Stop()
@@ -363,8 +377,18 @@ func (p *Provider) Watch(ctx context.Context, folder string, h provider.ChangeHa
 			if err := idleCmd.Close(); err != nil {
 				return fmt.Errorf("imap IDLE refresh close: %w", err)
 			}
-			if werr := <-waitCh; werr != nil {
-				return fmt.Errorf("imap IDLE refresh wait: %w", werr)
+			// Guard against half-open NAT sockets where server never acknowledges DONE.
+			select {
+			case werr := <-waitCh:
+				if werr != nil {
+					return fmt.Errorf("imap IDLE refresh wait: %w", werr)
+				}
+			case <-ctx.Done():
+				_ = c.Close()
+				return ctx.Err()
+			case <-time.After(20 * time.Second):
+				_ = c.Close()
+				return errors.New("imap IDLE refresh timed out (half-open connection)")
 			}
 		}
 	}
@@ -448,8 +472,9 @@ func (p *Provider) Send(ctx context.Context, out provider.OutgoingMessage) (prov
 		mail.WithTimeout(25 * time.Second),
 	}
 	if user != "" && p.cfg.Password != "" && p.cfg.SMTPTLS != provider.TLSPlain {
+		// Use AutoDiscover so SMTP servers preferring LOGIN or PLAIN (QQ/163/126/iCloud/Aliyun) all work.
 		opts = append(opts,
-			mail.WithSMTPAuth(mail.SMTPAuthPlain),
+			mail.WithSMTPAuth(mail.SMTPAuthAutoDiscover),
 			mail.WithUsername(user),
 			mail.WithPassword(p.cfg.Password),
 		)
@@ -558,9 +583,28 @@ func (s *imapSession) ensureSelected(folder string, readOnly bool) (*imap.Select
 	return sel, nil
 }
 
-func (s *imapSession) ListFolders(_ context.Context) ([]provider.Folder, error) {
+func (s *imapSession) bindCancel(ctx context.Context) func() {
+	if ctx == nil || ctx.Done() == nil {
+		return func() {}
+	}
+	cli := s.client
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			if cli != nil {
+				_ = cli.Close()
+			}
+		case <-done:
+		}
+	}()
+	return func() { close(done) }
+}
+
+func (s *imapSession) ListFolders(ctx context.Context) ([]provider.Folder, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.bindCancel(ctx)()
 
 	listCmd := s.client.List("", "*", nil)
 	mboxes, err := listCmd.Collect()
@@ -604,9 +648,10 @@ func (s *imapSession) ListFolders(_ context.Context) ([]provider.Folder, error) 
 	return out, nil
 }
 
-func (s *imapSession) FolderStatus(_ context.Context, folder string) (provider.Status, error) {
+func (s *imapSession) FolderStatus(ctx context.Context, folder string) (provider.Status, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.bindCancel(ctx)()
 
 	// RFC 3501 §6.3.10 warns against issuing STATUS on the currently selected mailbox;
 	// Coremail (NetEase 126/163) can return stale counts/UIDNEXT on a selected folder.
@@ -707,7 +752,7 @@ func (s *imapSession) FetchRecent(ctx context.Context, folder string, since time
 
 	batchSize := opt.BatchSize
 	if batchSize <= 0 {
-		batchSize = 200
+		batchSize = 50
 	}
 	var all []provider.MessageMeta
 	for start := 0; start < len(uids); start += batchSize {
@@ -765,11 +810,13 @@ func (s *imapSession) fetchNumSet(ctx context.Context, folder string, uidValidit
 		BodySection:   []*imap.FetchItemBodySection{bodySec},
 	}
 
+	defer s.bindCancel(ctx)()
 	bufs, err := s.client.Fetch(numSet, fetchOpts).Collect()
 	if err != nil && strings.Contains(err.Error(), "imapwire:") {
 		// Fallback for servers emitting malformed BODYSTRUCTURE on poison/spam messages:
 		// reconnect (stream may be desynced) and retry with literal-only FETCH items.
 		if rerr := s.reconnectLocked(ctx, folder, true); rerr == nil {
+			defer s.bindCancel(ctx)()
 			fallbackOpts := &imap.FetchOptions{
 				UID:          true,
 				Flags:        true,
@@ -913,9 +960,10 @@ func extractAttachmentsFromBS(bs imap.BodyStructure, prefix string) []provider.A
 	return nil
 }
 
-func (s *imapSession) FetchBody(_ context.Context, ref provider.MsgRef) (*provider.ParsedMessage, error) {
+func (s *imapSession) FetchBody(ctx context.Context, ref provider.MsgRef) (*provider.ParsedMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.bindCancel(ctx)()
 
 	raw, flags, err := s.fetchRawMessageLocked(ref)
 	if err != nil {
@@ -932,9 +980,10 @@ func (s *imapSession) FetchBody(_ context.Context, ref provider.MsgRef) (*provid
 	return pm, nil
 }
 
-func (s *imapSession) OpenAttachment(_ context.Context, ref provider.MsgRef, partID string) (io.ReadCloser, provider.AttachmentMeta, error) {
+func (s *imapSession) OpenAttachment(ctx context.Context, ref provider.MsgRef, partID string) (io.ReadCloser, provider.AttachmentMeta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.bindCancel(ctx)()
 
 	raw, _, err := s.fetchRawMessageLocked(ref)
 	if err != nil {
@@ -983,9 +1032,10 @@ func (s *imapSession) fetchRawMessageLocked(ref provider.MsgRef) ([]byte, []stri
 	return raw, flags, nil
 }
 
-func (s *imapSession) Search(_ context.Context, folder string, c provider.SearchCriteria) ([]uint32, error) {
+func (s *imapSession) Search(ctx context.Context, folder string, c provider.SearchCriteria) ([]uint32, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.bindCancel(ctx)()
 
 	if _, err := s.ensureSelected(folder, true); err != nil {
 		return nil, fmt.Errorf("imap SELECT %s: %w", folder, err)
@@ -1014,6 +1064,15 @@ func (s *imapSession) Search(_ context.Context, folder string, c provider.Search
 	}
 
 	res, err := s.client.UIDSearch(crit, nil).Wait()
+	if err != nil && strings.Contains(strings.ToUpper(err.Error()), "BADCHARSET") {
+		// NetEase 126/163 rejects CHARSET UTF-8 on IMAP SEARCH; retry date/flag criteria only if present.
+		asciiCrit := &imap.SearchCriteria{
+			Since:   crit.Since,
+			Before:  crit.Before,
+			NotFlag: crit.NotFlag,
+		}
+		res, err = s.client.UIDSearch(asciiCrit, nil).Wait()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("imap UID SEARCH: %w", err)
 	}
@@ -1025,9 +1084,10 @@ func (s *imapSession) Search(_ context.Context, folder string, c provider.Search
 	return out, nil
 }
 
-func (s *imapSession) SetFlags(_ context.Context, refs []provider.MsgRef, add, remove []string) error {
+func (s *imapSession) SetFlags(ctx context.Context, refs []provider.MsgRef, add, remove []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.bindCancel(ctx)()
 
 	byFolder := groupRefsByFolder(refs)
 	for folder, uidSet := range byFolder {
@@ -1058,9 +1118,10 @@ func (s *imapSession) SetFlags(_ context.Context, refs []provider.MsgRef, add, r
 	return nil
 }
 
-func (s *imapSession) Move(_ context.Context, refs []provider.MsgRef, dest string) error {
+func (s *imapSession) Move(ctx context.Context, refs []provider.MsgRef, dest string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.bindCancel(ctx)()
 
 	byFolder := groupRefsByFolder(refs)
 	for folder, uidSet := range byFolder {
@@ -1078,9 +1139,10 @@ func (s *imapSession) Move(_ context.Context, refs []provider.MsgRef, dest strin
 	return nil
 }
 
-func (s *imapSession) PermanentDelete(_ context.Context, refs []provider.MsgRef) error {
+func (s *imapSession) PermanentDelete(ctx context.Context, refs []provider.MsgRef) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.bindCancel(ctx)()
 
 	byFolder := groupRefsByFolder(refs)
 	caps := s.client.Caps()
@@ -1099,7 +1161,10 @@ func (s *imapSession) PermanentDelete(_ context.Context, refs []provider.MsgRef)
 		}
 		if hasUIDPlus {
 			if err := s.client.UIDExpunge(uidSet).Close(); err != nil {
-				return fmt.Errorf("imap UID EXPUNGE: %w", err)
+				// Some servers advertise UIDPLUS but fail UID EXPUNGE on specific folders; fall back to EXPUNGE.
+				if expErr := s.client.Expunge().Close(); expErr != nil {
+					return fmt.Errorf("imap UID EXPUNGE (%v) and EXPUNGE fallback: %w", err, expErr)
+				}
 			}
 		} else {
 			if err := s.client.Expunge().Close(); err != nil {
@@ -1110,9 +1175,10 @@ func (s *imapSession) PermanentDelete(_ context.Context, refs []provider.MsgRef)
 	return nil
 }
 
-func (s *imapSession) Append(_ context.Context, folder string, raw []byte, flags []string) error {
+func (s *imapSession) Append(ctx context.Context, folder string, raw []byte, flags []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.bindCancel(ctx)()
 
 	cmd := s.client.Append(folder, int64(len(raw)), &imap.AppendOptions{
 		Flags: toIMAPFlags(flags),

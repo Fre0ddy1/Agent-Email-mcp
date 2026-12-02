@@ -18,6 +18,10 @@
             <n-input-number v-model:value="settings.idle_refresh_seconds" :min="60" :max="1700" style="width: 140px" />
             <span style="margin-left: 10px; color: #6b7280; font-size: 13px; white-space: nowrap">秒（默认 540）</span>
           </n-form-item>
+          <n-form-item label="无 IDLE 邮箱轮询间隔">
+            <n-input-number v-model:value="settings.inbox_poll_seconds" :min="30" :max="600" style="width: 140px" />
+            <span style="margin-left: 10px; color: #6b7280; font-size: 13px; white-space: nowrap">秒（默认 60，126/163 建议 30–60）</span>
+          </n-form-item>
           <n-form-item label="其他文件夹轮询间隔">
             <n-input-number v-model:value="settings.poll_interval_seconds" :min="60" :max="3600" style="width: 140px" />
             <span style="margin-left: 10px; color: #6b7280; font-size: 13px; white-space: nowrap">秒（默认 600）</span>
@@ -65,6 +69,7 @@ const savingPwd = ref(false)
 const settings = ref({
   index_days: 90,
   idle_refresh_seconds: 540,
+  inbox_poll_seconds: 60,
   poll_interval_seconds: 600,
   events_retention_days: 30
 })

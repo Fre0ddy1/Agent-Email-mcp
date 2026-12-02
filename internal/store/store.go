@@ -582,6 +582,42 @@ FROM attachments_meta WHERE message_id=? AND part_id=?`, messageID, partID).Scan
 	return a, nil
 }
 
+// UpsertAttachments persists newly discovered attachment parts (e.g. after full FetchBody on servers
+// whose BODYSTRUCTURE failed to parse) and marks the parent message has_att=1.
+func (s *Store) UpsertAttachments(ctx context.Context, messageID int64, atts []provider.AttachmentMeta) error {
+	if len(atts) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	for _, att := range atts {
+		_, err := tx.ExecContext(ctx, `
+INSERT INTO attachments_meta(message_id, part_id, filename, content_type, size, content_id, is_inline)
+VALUES (?,?,?,?,?,?,?)
+ON CONFLICT(message_id, part_id) DO UPDATE SET
+	filename=excluded.filename, content_type=excluded.content_type, size=excluded.size`,
+			messageID, att.PartID, att.Filename, att.ContentType, att.Size, att.ContentID, boolToInt(att.Inline))
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE messages SET has_att=1 WHERE id=?`, messageID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	tx = nil
+	return nil
+}
+
 func (s *Store) UpdateMessageFlags(ctx context.Context, id int64, flags []string) error {
 	isUnread := true
 	isFlagged := false

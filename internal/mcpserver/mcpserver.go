@@ -612,18 +612,25 @@ func (s *Server) registerTools() {
 			truncated = true
 		}
 
-		// Sync attachments list if parsed discovered parts
+		// Sync attachments list if parsed discovered parts (e.g. after BODYSTRUCTURE fallback)
 		atts, _ := s.store.ListAttachments(ctx, msg.ID)
 		if len(atts) == 0 && len(parsed.Attachments) > 0 {
-			for _, pa := range parsed.Attachments {
-				atts = append(atts, store.AttachmentRecord{
-					PartID:      pa.PartID,
-					Filename:    pa.Filename,
-					ContentType: pa.ContentType,
-					Size:        pa.Size,
-					ContentID:   pa.ContentID,
-					Inline:      pa.Inline,
-				})
+			if uerr := s.store.UpsertAttachments(ctx, msg.ID, parsed.Attachments); uerr == nil {
+				if reloaded, rerr := s.store.ListAttachments(ctx, msg.ID); rerr == nil && len(reloaded) > 0 {
+					atts = reloaded
+				}
+			}
+			if len(atts) == 0 {
+				for _, pa := range parsed.Attachments {
+					atts = append(atts, store.AttachmentRecord{
+						PartID:      pa.PartID,
+						Filename:    pa.Filename,
+						ContentType: pa.ContentType,
+						Size:        pa.Size,
+						ContentID:   pa.ContentID,
+						Inline:      pa.Inline,
+					})
+				}
 			}
 		}
 		if atts == nil {

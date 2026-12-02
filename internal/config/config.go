@@ -28,6 +28,7 @@ const (
 	DefaultCacheMaxBytes = 500 * 1024 * 1024 // 500 MiB
 	DefaultIndexDays     = 90
 	DefaultIdleRefreshS  = 540 // 9 minutes
+	DefaultInboxPollS    = 60  // 60 seconds fallback when server lacks IDLE (e.g. 126/163)
 	DefaultPollIntervalS = 600 // 10 minutes
 	DefaultRetentionDays = 30
 )
