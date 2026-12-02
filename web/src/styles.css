@@ -1,0 +1,65 @@
+:root {
+  --mm-bg: #f4f6f9;
+  --mm-surface: #ffffff;
+  --mm-border: #e5e8ef;
+  --mm-text: #1f2937;
+  --mm-muted: #6b7280;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--mm-bg);
+  color: var(--mm-text);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+}
+
+.mm-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.mm-page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.mm-page-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--mm-text);
+}
+
+.mm-page-subtitle {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--mm-muted);
+}
+
+.mm-equal-grid {
+  display: grid;
+  gap: 16px;
+}
+
+.mm-equal-grid > .n-card {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.mm-equal-grid > .n-card > .n-card__content {
+  flex: 1;
+}
+
+.mm-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}

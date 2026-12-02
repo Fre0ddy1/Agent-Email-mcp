@@ -1,0 +1,26 @@
+services:
+  mailmcp:
+    # 将 OWNER 替换为你的 GitHub 用户名或组织名（全小写）
+    image: ghcr.io/OWNER/mailmcp:latest
+    container_name: mailmcp
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      TZ: Asia/Shanghai
+      GOMEMLIMIT: 96MiB
+      # 强烈建议通过 `openssl rand -base64 32` 生成固定主密钥；若留空则自动生成 /data/master.key
+      # 备份 ./data 目录时请务必同时备份此密钥，否则加密存储的邮箱授权码将无法解密！
+      MAILMCP_MASTER_KEY: "${MAILMCP_MASTER_KEY:-}"
+      # 首次启动管理员密码（留空则会生成随机密码并打印在容器日志中）
+      MAILMCP_ADMIN_PASSWORD: "${MAILMCP_ADMIN_PASSWORD:-}"
+      # 经雷池反代对外暴露的公网根地址（用于生成附件签名下载链接）
+      MAILMCP_PUBLIC_BASE_URL: "${MAILMCP_PUBLIC_BASE_URL:-}"
+      MAILMCP_TRUST_PROXY: "true"
+      MAILMCP_LOG_LEVEL: "info"
+    ports:
+      # MCP Streamable HTTP & 附件下载端口（建议由雷池 WAF 反代暴露 HTTPS）
+      - "8080:8080"
+      # 管理后台端口（建议仅在局域网或 VPN 内访问）
+      - "8081:8081"
+    volumes:
+      - ./data:/data

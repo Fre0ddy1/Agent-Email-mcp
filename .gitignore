@@ -1,0 +1,27 @@
+# Binaries & build outputs
+/mailmcp
+/mailmcp.exe
+*.exe
+*.out
+coverage.txt
+
+# Local data & demo data
+/.demo-data/
+/data/
+*.db
+*.db-wal
+*.db-shm
+master.key
+
+# Frontend
+/web/node_modules/
+/web/dist/*
+!/web/dist/.gitkeep
+/web/.vite/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
