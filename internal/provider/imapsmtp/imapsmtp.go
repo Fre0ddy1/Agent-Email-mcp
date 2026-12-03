@@ -723,25 +723,63 @@ func (s *imapSession) FetchRecent(ctx context.Context, folder string, since time
 		return nil, nil
 	}
 
+	var uids []imap.UID
+	searchCtx, searchCancel := context.WithTimeout(ctx, 45*time.Second)
+	unbindSearch := s.bindCancel(searchCtx)
 	criteria := &imap.SearchCriteria{}
 	if !since.IsZero() {
 		criteria.Since = since
 	}
-	var uids []imap.UID
 	searchData, err := s.client.UIDSearch(criteria, nil).Wait()
+	unbindSearch()
+	searchCancel()
 	if err == nil {
 		uids = searchData.AllUIDs()
 	}
-	// Fallback: if UID SEARCH SINCE returned 0 (or errored on Coremail) while mailbox has messages,
-	// fetch the latest 50 messages by sequence number so the mailbox is never left empty.
+
+	// Fallback: if UID SEARCH returned 0 (or errored on Coremail) while mailbox has messages:
+	// - for full history (since.IsZero()), fetch by sequence range 1:NumMessages in batches;
+	// - for date-bounded sync, fetch the latest 50 messages by sequence number so the mailbox is never left empty.
 	if len(uids) == 0 && sel.NumMessages > 0 {
 		startSeq := uint32(1)
-		if sel.NumMessages > 50 {
+		if !since.IsZero() && sel.NumMessages > 50 {
 			startSeq = sel.NumMessages - 49
 		}
-		var seqSet imap.SeqSet
-		seqSet.AddRange(startSeq, sel.NumMessages)
-		return s.fetchNumSet(ctx, folder, sel.UIDValidity, seqSet, 0, opt)
+		batchSize := opt.BatchSize
+		if batchSize <= 0 {
+			batchSize = 50
+		}
+		total := int(sel.NumMessages - startSeq + 1)
+		var all []provider.MessageMeta
+		processed := 0
+		// Fetch newest-first so latest messages appear immediately
+		for end := sel.NumMessages; end >= startSeq; {
+			bStart := startSeq
+			if end >= uint32(batchSize) && end-uint32(batchSize)+1 > startSeq {
+				bStart = end - uint32(batchSize) + 1
+			}
+			var seqSet imap.SeqSet
+			seqSet.AddRange(bStart, end)
+			batchCtx, batchCancel := context.WithTimeout(ctx, 45*time.Second)
+			batch, ferr := s.fetchNumSet(batchCtx, folder, sel.UIDValidity, seqSet, 0, opt)
+			batchCancel()
+			if ferr != nil {
+				return all, ferr
+			}
+			processed += int(end - bStart + 1)
+			if opt.OnBatch != nil {
+				if cerr := opt.OnBatch(batch, processed, total); cerr != nil {
+					return nil, cerr
+				}
+			} else {
+				all = append(all, batch...)
+			}
+			if bStart == startSeq {
+				break
+			}
+			end = bStart - 1
+		}
+		return all, nil
 	}
 	if len(uids) == 0 {
 		return nil, nil
@@ -750,23 +788,52 @@ func (s *imapSession) FetchRecent(ctx context.Context, folder string, since time
 		uids = uids[len(uids)-opt.MaxMessages:]
 	}
 
+	// Filter out already-indexed UIDs when rebaselining/resuming
+	if len(opt.SkipUIDs) > 0 {
+		filtered := make([]imap.UID, 0, len(uids))
+		for _, u := range uids {
+			if _, ok := opt.SkipUIDs[uint32(u)]; !ok {
+				filtered = append(filtered, u)
+			}
+		}
+		uids = filtered
+	}
+	if len(uids) == 0 {
+		return nil, nil
+	}
+
 	batchSize := opt.BatchSize
 	if batchSize <= 0 {
 		batchSize = 50
 	}
+	total := len(uids)
+	processed := 0
 	var all []provider.MessageMeta
-	for start := 0; start < len(uids); start += batchSize {
-		end := start + batchSize
-		if end > len(uids) {
-			end = len(uids)
+	// Fetch newest-first (tail batches first) so recent emails become searchable immediately
+	for end := len(uids); end > 0; end -= batchSize {
+		if ctx.Err() != nil {
+			return all, ctx.Err()
+		}
+		start := end - batchSize
+		if start < 0 {
+			start = 0
 		}
 		var set imap.UIDSet
 		set.AddNum(uids[start:end]...)
-		batch, err := s.fetchNumSet(ctx, folder, sel.UIDValidity, set, 0, opt)
+		batchCtx, batchCancel := context.WithTimeout(ctx, 45*time.Second)
+		batch, err := s.fetchNumSet(batchCtx, folder, sel.UIDValidity, set, 0, opt)
+		batchCancel()
 		if err != nil {
 			return all, err
 		}
-		all = append(all, batch...)
+		processed += end - start
+		if opt.OnBatch != nil {
+			if cerr := opt.OnBatch(batch, processed, total); cerr != nil {
+				return nil, cerr
+			}
+		} else {
+			all = append(all, batch...)
+		}
 	}
 	return all, nil
 }

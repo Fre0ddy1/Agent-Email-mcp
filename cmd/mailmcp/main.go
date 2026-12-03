@@ -17,6 +17,7 @@ import (
 	"github.com/Fre0ddy1/Agent-Email-mcp/internal/config"
 	"github.com/Fre0ddy1/Agent-Email-mcp/internal/demo"
 	"github.com/Fre0ddy1/Agent-Email-mcp/internal/events"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/logbuf"
 	"github.com/Fre0ddy1/Agent-Email-mcp/internal/mcpserver"
 	"github.com/Fre0ddy1/Agent-Email-mcp/internal/notify"
 	"github.com/Fre0ddy1/Agent-Email-mcp/internal/policy"
@@ -69,7 +70,8 @@ func runServe(isDemo bool) {
 		}
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: parseLogLevel(cfg.LogLevel)}))
+	logRing := logbuf.New(300)
+	logger := slog.New(logRing.Wrap(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: parseLogLevel(cfg.LogLevel)})))
 	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -108,6 +110,7 @@ func runServe(isDemo bool) {
 		}
 	}))
 	adm = admin.New(cfg, st, sealer, sy, bus, disp, logger)
+	adm.SetLogBuffer(logRing)
 	adm.StartLiveBridge(ctx)
 
 	if isDemo {

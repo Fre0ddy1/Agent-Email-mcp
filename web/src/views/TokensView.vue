@@ -19,8 +19,33 @@
     </n-alert>
 
     <n-card size="small">
-      <n-data-table :columns="columns" :data="tokens" :loading="loading" :bordered="false" :scroll-x="820" />
+      <n-data-table :columns="columns" :data="tokens" :loading="loading" :bordered="false" :scroll-x="860" />
     </n-card>
+
+    <n-modal v-model:show="showSnippetModal" preset="card" :title="`MCP 接入配置 - ${snippetTokenName}`" style="width: 640px; max-width: 95vw">
+      <n-form label-placement="top">
+        <n-form-item label="MCP 服务地址（可改为你的雷池反代公网 HTTPS 地址）">
+          <n-input v-model:value="mcpEndpointURL" placeholder="https://mail.example.com/mcp" />
+        </n-form-item>
+        <n-form-item label="Streamable HTTP MCP 客户端配置 (JSON)">
+          <div style="width: 100%">
+            <pre class="mm-mono" style="margin: 0 0 8px; white-space: pre-wrap; word-break: break-all; background: #f8fafc; padding: 12px; border-radius: 8px; border: 1px solid #e5e7eb">{{ mcpConfigJSON }}</pre>
+            <n-button size="small" type="primary" @click="copyText(mcpConfigJSON)">复制 JSON 配置</n-button>
+          </div>
+        </n-form-item>
+        <n-form-item label="快速连通性探活命令 (curl)">
+          <div style="width: 100%">
+            <pre class="mm-mono" style="margin: 0 0 8px; white-space: pre-wrap; word-break: break-all; background: #f8fafc; padding: 12px; border-radius: 8px; border: 1px solid #e5e7eb">{{ mcpCurlCmd }}</pre>
+            <n-button size="small" secondary @click="copyText(mcpCurlCmd)">复制 curl 命令</n-button>
+          </div>
+        </n-form-item>
+      </n-form>
+      <template #footer>
+        <n-space justify="end">
+          <n-button secondary @click="showSnippetModal = false">关闭</n-button>
+        </n-space>
+      </template>
+    </n-modal>
 
     <n-modal v-model:show="showModal" preset="card" :title="editingId ? '编辑 Token 权限' : '创建 Agent Token'" style="width: 600px; max-width: 95vw">
       <n-form label-placement="left" label-width="125">
@@ -67,7 +92,7 @@
 
 <script setup lang="ts">
 import { computed, h, onMounted, ref } from 'vue'
-import { NButton, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
+import { NButton, NPopconfirm, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
 import { apiRequest, type Account, type TokenRecord, type WebhookTarget } from '../api'
 
 const message = useMessage()
@@ -80,6 +105,56 @@ const showModal = ref(false)
 const editingId = ref('')
 const createdPlaintext = ref('')
 const allowlistText = ref('')
+
+const showSnippetModal = ref(false)
+const snippetTokenName = ref('')
+const snippetTokenValue = ref('')
+const defaultMCPURL =
+  typeof window !== 'undefined'
+    ? `${window.location.protocol}//${window.location.hostname}:8080/mcp`
+    : 'https://mail.example.com/mcp'
+const mcpEndpointURL = ref(defaultMCPURL)
+
+const mcpConfigJSON = computed(() =>
+  JSON.stringify(
+    {
+      mcpServers: {
+        mailmcp: {
+          type: 'streamable-http',
+          url: mcpEndpointURL.value.trim() || defaultMCPURL,
+          headers: {
+            Authorization: `Bearer ${snippetTokenValue.value || '<YOUR_MAILMCP_TOKEN>'}`
+          }
+        }
+      }
+    },
+    null,
+    2
+  )
+)
+
+const mcpCurlCmd = computed(
+  () =>
+    `curl -sS -X POST "${mcpEndpointURL.value.trim() || defaultMCPURL}" \\\n  -H "Authorization: Bearer ${snippetTokenValue.value || '<YOUR_MAILMCP_TOKEN>'}" \\\n  -H "Content-Type: application/json" \\\n  -H "Accept: application/json, text/event-stream" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}'`
+)
+
+function openSnippet(row: TokenRecord) {
+  snippetTokenName.value = row.name
+  snippetTokenValue.value =
+    createdPlaintext.value && createdPlaintext.value.startsWith(row.token_prefix)
+      ? createdPlaintext.value
+      : `${row.token_prefix}***<替换为完整Token>`
+  showSnippetModal.value = true
+}
+
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    message.success('已复制到剪贴板')
+  } catch {
+    message.info('请手动选中并复制')
+  }
+}
 
 const form = ref({
   name: '',
@@ -191,12 +266,24 @@ const columns: DataTableColumns<TokenRecord> = [
   {
     title: '操作',
     key: 'actions',
-    width: 170,
+    width: 245,
     render: (row) =>
-      h(NSpace, { size: 8 }, {
+      h(NSpace, { size: 6 }, {
         default: () => [
+          h(NButton, { size: 'small', secondary: true, onClick: () => openSnippet(row) }, { default: () => 'MCP 接入' }),
           h(NButton, { size: 'small', secondary: true, onClick: () => openEdit(row) }, { default: () => '编辑' }),
-          h(NButton, { size: 'small', type: 'error', secondary: true, onClick: () => revoke(row) }, { default: () => '吊销' })
+          h(
+            NPopconfirm,
+            {
+              positiveText: '确认吊销',
+              negativeText: '取消',
+              onPositiveClick: () => revoke(row)
+            },
+            {
+              trigger: () => h(NButton, { size: 'small', type: 'error', secondary: true }, { default: () => '吊销' }),
+              default: () => `确认吊销 Agent「${row.name}」的 Token？吊销后立即失效。`
+            }
+          )
         ]
       })
   }

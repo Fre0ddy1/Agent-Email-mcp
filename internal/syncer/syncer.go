@@ -39,6 +39,19 @@ func defaultOptions() Options {
 	}
 }
 
+// SyncProgress reports live batch-sync / historical rebaseline progress for an account.
+type SyncProgress struct {
+	AccountID string `json:"account_id"`
+	Folder    string `json:"folder"`
+	Running   bool   `json:"running"`
+	Mode      string `json:"mode"` // "baseline" | "rebaseline"
+	Processed int    `json:"processed"`
+	Total     int    `json:"total"`
+	Indexed   int    `json:"indexed"`
+	Error     string `json:"error,omitempty"`
+	UpdatedAt string `json:"updated_at"`
+}
+
 // Manager supervises all enabled mail accounts, maintains pooled ops connections, and runs cleanup.
 type Manager struct {
 	store  *store.Store
@@ -47,11 +60,13 @@ type Manager struct {
 	logger *slog.Logger
 	opts   Options
 
-	mu       sync.Mutex
-	rootCtx  context.Context
-	cancel   context.CancelFunc
-	workers  map[string]*accountWorker
-	onStatus func(accountID, status, lastErr string)
+	mu         sync.Mutex
+	rootCtx    context.Context
+	cancel     context.CancelFunc
+	workers    map[string]*accountWorker
+	onStatus   func(accountID, status, lastErr string)
+	onProgress func(SyncProgress)
+	progress   map[string]SyncProgress
 }
 
 // NewManager creates a syncer Manager.
@@ -64,12 +79,13 @@ func NewManager(st *store.Store, sealer *secret.Sealer, bus *events.Bus, logger 
 		fn(&o)
 	}
 	return &Manager{
-		store:   st,
-		sealer:  sealer,
-		bus:     bus,
-		logger:  logger,
-		opts:    o,
-		workers: make(map[string]*accountWorker),
+		store:    st,
+		sealer:   sealer,
+		bus:      bus,
+		logger:   logger,
+		opts:     o,
+		workers:  make(map[string]*accountWorker),
+		progress: make(map[string]SyncProgress),
 	}
 }
 
@@ -78,6 +94,35 @@ func (m *Manager) SetStatusCallback(fn func(accountID, status, lastErr string)) 
 	m.mu.Lock()
 	m.onStatus = fn
 	m.mu.Unlock()
+}
+
+// SetProgressCallback sets an optional callback notified on batch sync/rebaseline progress updates.
+func (m *Manager) SetProgressCallback(fn func(SyncProgress)) {
+	m.mu.Lock()
+	m.onProgress = fn
+	m.mu.Unlock()
+}
+
+// GetProgress returns a snapshot of current/recent sync progress keyed by account ID.
+func (m *Manager) GetProgress() map[string]SyncProgress {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]SyncProgress, len(m.progress))
+	for k, v := range m.progress {
+		out[k] = v
+	}
+	return out
+}
+
+func (m *Manager) emitProgress(p SyncProgress) {
+	p.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	m.mu.Lock()
+	m.progress[p.AccountID] = p
+	cb := m.onProgress
+	m.mu.Unlock()
+	if cb != nil {
+		cb(p)
+	}
 }
 
 // Start launches supervisors for all enabled accounts and the daily cleanup loop.
@@ -155,7 +200,7 @@ func (m *Manager) RemoveAccount(accountID string) {
 	}
 }
 
-// TriggerSync performs an immediate incremental sync of INBOX for accountID.
+// TriggerSync performs an immediate incremental sync of INBOX (plus configured PollFolders) for accountID.
 func (m *Manager) TriggerSync(ctx context.Context, accountID string) error {
 	m.mu.Lock()
 	w, ok := m.workers[accountID]
@@ -163,7 +208,82 @@ func (m *Manager) TriggerSync(ctx context.Context, accountID string) error {
 	if !ok {
 		return fmt.Errorf("account %q is not active", accountID)
 	}
-	return w.syncFolder(ctx, "INBOX", false)
+	if err := w.syncFolder(ctx, "INBOX", false); err != nil {
+		return err
+	}
+	for _, pf := range w.acc.PollFolders {
+		if strings.EqualFold(pf, "INBOX") || strings.TrimSpace(pf) == "" {
+			continue
+		}
+		_ = w.syncFolder(ctx, pf, false)
+	}
+	return nil
+}
+
+// TriggerRebaseline starts an asynchronous historical backfill for accountID.
+// days == 0 uses the configured index_days setting; days < 0 backfills ALL history; days > 0 backfills the last N days.
+// Historical messages are persisted in streaming batches WITHOUT emitting webhook notifications.
+func (m *Manager) TriggerRebaseline(_ context.Context, accountID string, days int, folders []string) error {
+	m.mu.Lock()
+	w, ok := m.workers[accountID]
+	if ok && m.progress[accountID].Running {
+		m.mu.Unlock()
+		return fmt.Errorf("account %q already has a sync job running", accountID)
+	}
+	m.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("account %q is not active", accountID)
+	}
+
+	targetFolders := make([]string, 0, 1+len(w.acc.PollFolders))
+	if len(folders) > 0 {
+		for _, f := range folders {
+			if strings.TrimSpace(f) != "" {
+				targetFolders = append(targetFolders, strings.TrimSpace(f))
+			}
+		}
+	} else {
+		targetFolders = append(targetFolders, "INBOX")
+		for _, pf := range w.acc.PollFolders {
+			if !strings.EqualFold(pf, "INBOX") && strings.TrimSpace(pf) != "" {
+				targetFolders = append(targetFolders, strings.TrimSpace(pf))
+			}
+		}
+	}
+
+	m.emitProgress(SyncProgress{
+		AccountID: accountID,
+		Folder:    targetFolders[0],
+		Running:   true,
+		Mode:      "rebaseline",
+	})
+
+	go func() {
+		var lastErr string
+		totalIndexed := 0
+		for _, fn := range targetFolders {
+			if w.ctx.Err() != nil {
+				lastErr = "canceled"
+				break
+			}
+			n, err := w.syncFolderWithDays(w.ctx, fn, true, days, "rebaseline")
+			totalIndexed += n
+			if err != nil {
+				lastErr = err.Error()
+				m.logger.Warn("syncer: historical rebaseline folder failed",
+					"account", accountID, "folder", fn, "days", days, "err", err)
+			}
+		}
+		m.emitProgress(SyncProgress{
+			AccountID: accountID,
+			Folder:    strings.Join(targetFolders, ", "),
+			Running:   false,
+			Mode:      "rebaseline",
+			Indexed:   totalIndexed,
+			Error:     lastErr,
+		})
+	}()
+	return nil
 }
 
 // BuildAccountConfig loads and decrypts provider.AccountConfig for accountID.
@@ -662,6 +782,13 @@ func (w *accountWorker) initialAndCatchupSync(ctx context.Context) error {
 }
 
 func (w *accountWorker) syncFolder(ctx context.Context, folderName string, forceRebaseline bool) error {
+	_, err := w.syncFolderWithDays(ctx, folderName, forceRebaseline, 0, "baseline")
+	return err
+}
+
+// syncFolderWithDays performs baseline/rebaseline or incremental sync for one folder.
+// daysOverride: 0 => configured index_days; < 0 => all history (zero since); > 0 => last N days.
+func (w *accountWorker) syncFolderWithDays(ctx context.Context, folderName string, forceRebaseline bool, daysOverride int, mode string) (int, error) {
 	folderRec, err := w.mgr.store.GetFolderByName(ctx, w.acc.ID, folderName)
 	if errors.Is(err, store.ErrNotFound) {
 		folderRec, err = w.mgr.store.UpsertFolder(ctx, store.Folder{
@@ -670,7 +797,7 @@ func (w *accountWorker) syncFolder(ctx context.Context, folderName string, force
 		})
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	var status provider.Status
@@ -682,16 +809,17 @@ func (w *accountWorker) syncFolder(ctx context.Context, folderName string, force
 	})
 	statusCancel()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	needBaseline := forceRebaseline || !folderRec.Baselined
-	if folderRec.Baselined && folderRec.UIDValidity != 0 && status.UIDValidity != 0 && status.UIDValidity != folderRec.UIDValidity {
+	uidValidityChanged := folderRec.Baselined && folderRec.UIDValidity != 0 && status.UIDValidity != 0 && status.UIDValidity != folderRec.UIDValidity
+	if uidValidityChanged {
 		// UIDVALIDITY changed: clear local folder cache and re-establish baseline WITHOUT emitting events
 		w.mgr.logger.Warn("syncer: UIDVALIDITY changed, rebaselining folder",
 			"account", w.acc.ID, "folder", folderName, "old", folderRec.UIDValidity, "new", status.UIDValidity)
 		if err := w.mgr.store.ClearFolderMessages(ctx, folderRec.ID); err != nil {
-			return err
+			return 0, err
 		}
 		needBaseline = true
 		folderRec.LastUID = 0
@@ -704,40 +832,88 @@ func (w *accountWorker) syncFolder(ctx context.Context, folderName string, force
 	}
 
 	if needBaseline {
-		since := time.Now().UTC().AddDate(0, 0, -w.mgr.indexDays(ctx))
-		var metas []provider.MessageMeta
-		fetchCtx, fetchCancel := context.WithTimeout(ctx, 120*time.Second)
+		var since time.Time
+		switch {
+		case daysOverride < 0:
+			since = time.Time{} // full history
+		case daysOverride > 0:
+			since = time.Now().UTC().AddDate(0, 0, -daysOverride)
+		default:
+			since = time.Now().UTC().AddDate(0, 0, -w.mgr.indexDays(ctx))
+		}
+
+		// Skip UIDs already stored in SQLite (same UIDVALIDITY) so historical rebaseline only fetches missing mail
+		if !uidValidityChanged && folderRec.UIDValidity != 0 && (status.UIDValidity == 0 || status.UIDValidity == folderRec.UIDValidity) {
+			if existing, uerr := w.mgr.store.ListFolderUIDs(ctx, folderRec.ID); uerr == nil && len(existing) > 0 {
+				opt.SkipUIDs = existing
+			}
+		}
+
+		maxUID := folderRec.LastUID
+		indexedNew := 0
+		opt.OnBatch = func(batch []provider.MessageMeta, processed, total int) error {
+			for _, meta := range batch {
+				if _, inserted, uerr := w.mgr.store.UpsertMessage(ctx, w.acc.ID, folderRec.ID, meta); uerr != nil {
+					w.mgr.logger.Warn("syncer: baseline upsert message failed", "uid", meta.UID, "err", uerr)
+				} else if inserted {
+					indexedNew++
+				}
+				if meta.UID > maxUID {
+					maxUID = meta.UID
+				}
+			}
+			w.mgr.emitProgress(SyncProgress{
+				AccountID: w.acc.ID,
+				Folder:    folderName,
+				Running:   true,
+				Mode:      mode,
+				Processed: processed,
+				Total:     total,
+				Indexed:   indexedNew,
+			})
+			return nil
+		}
+
+		// Per-batch timeouts (45s each) are enforced inside FetchRecent; allow generous overall budget for large mailboxes
+		fetchCtx, fetchCancel := context.WithTimeout(ctx, 20*time.Minute)
 		err := w.withOpsSession(fetchCtx, func(sess provider.Session) error {
-			var ferr error
-			metas, ferr = sess.FetchRecent(fetchCtx, folderName, since, opt)
+			metas, ferr := sess.FetchRecent(fetchCtx, folderName, since, opt)
+			// Backwards-compatible fallback if a custom Provider ignores OnBatch and returns metas directly
+			if len(metas) > 0 && indexedNew == 0 {
+				_ = opt.OnBatch(metas, len(metas), len(metas))
+			}
 			return ferr
 		})
 		fetchCancel()
 		if err != nil {
-			return err
-		}
-		maxUID := folderRec.LastUID
-		for _, meta := range metas {
-			if _, _, err := w.mgr.store.UpsertMessage(ctx, w.acc.ID, folderRec.ID, meta); err != nil {
-				w.mgr.logger.Warn("syncer: baseline upsert message failed", "uid", meta.UID, "err", err)
+			// Save partial progress even if interrupted midway, keeping baselined unchanged if first run
+			if maxUID > folderRec.LastUID && folderRec.Baselined {
+				_ = w.mgr.store.UpdateFolderSyncState(ctx, folderRec.ID, status.UIDValidity, maxUID, status.UIDNext, status.NumMessages, status.NumUnseen, true)
 			}
-			if meta.UID > maxUID {
-				maxUID = meta.UID
-			}
+			return indexedNew, err
 		}
 		if status.UIDNext > 1 && status.UIDNext-1 > maxUID {
 			maxUID = status.UIDNext - 1
 		}
 		w.mgr.logger.Info("syncer: folder baseline completed",
-			"account", w.acc.ID, "folder", folderName,
-			"server_messages", status.NumMessages, "indexed", len(metas),
+			"account", w.acc.ID, "folder", folderName, "mode", mode,
+			"server_messages", status.NumMessages, "indexed", indexedNew,
 			"uidvalidity", status.UIDValidity, "last_uid", maxUID, "uidnext", status.UIDNext)
-		return w.mgr.store.UpdateFolderSyncState(ctx, folderRec.ID, status.UIDValidity, maxUID, status.UIDNext, status.NumMessages, status.NumUnseen, true)
+		if mode == "baseline" {
+			w.mgr.emitProgress(SyncProgress{
+				AccountID: w.acc.ID,
+				Folder:    folderName,
+				Running:   false,
+				Mode:      mode,
+				Indexed:   indexedNew,
+			})
+		}
+		return indexedNew, w.mgr.store.UpdateFolderSyncState(ctx, folderRec.ID, status.UIDValidity, maxUID, status.UIDNext, status.NumMessages, status.NumUnseen, true)
 	}
 
 	// Incremental sync: fetch UIDs > LastUID
 	if status.UIDNext > 0 && status.UIDNext <= folderRec.LastUID+1 && status.NumMessages == folderRec.NumMessages {
-		return nil
+		return 0, nil
 	}
 
 	var metas []provider.MessageMeta
@@ -749,7 +925,7 @@ func (w *accountWorker) syncFolder(ctx context.Context, folderName string, force
 	})
 	incCancel()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	maxUID := folderRec.LastUID
@@ -779,10 +955,10 @@ func (w *accountWorker) syncFolder(ctx context.Context, folderName string, force
 		maxUID = status.UIDNext - 1
 	}
 	if err := w.mgr.store.UpdateFolderSyncState(ctx, folderRec.ID, status.UIDValidity, maxUID, status.UIDNext, status.NumMessages, status.NumUnseen, true); err != nil {
-		return err
+		return insertedCount, err
 	}
 	_ = w.mgr.store.UpdateAccountStatus(ctx, w.acc.ID, w.currentStatus(), "", true)
-	return nil
+	return insertedCount, nil
 }
 
 func (w *accountWorker) currentStatus() string {

@@ -224,8 +224,21 @@ func (s *Store) ListAccounts(ctx context.Context) ([]Account, error) {
 			}
 		}
 	}
+	serverCounts := map[string]int{}
+	sRows, err := s.db.QueryContext(ctx, `SELECT account_id, COALESCE(SUM(num_messages), 0) FROM folders WHERE baselined=1 OR UPPER(name)='INBOX' GROUP BY account_id`)
+	if err == nil {
+		defer sRows.Close()
+		for sRows.Next() {
+			var id string
+			var cnt int
+			if sRows.Scan(&id, &cnt) == nil {
+				serverCounts[id] = cnt
+			}
+		}
+	}
 	for i := range out {
 		out[i].MessageCount = counts[out[i].ID]
+		out[i].ServerMessages = serverCounts[out[i].ID]
 	}
 	return out, nil
 }
@@ -324,6 +337,42 @@ FROM folders WHERE account_id=? ORDER BY CASE WHEN UPPER(name)='INBOX' THEN 0 EL
 			return nil, err
 		}
 		out = append(out, f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	counts := map[int64]int{}
+	cRows, err := s.db.QueryContext(ctx, `SELECT folder_id, COUNT(*) FROM messages WHERE account_id=? GROUP BY folder_id`, accountID)
+	if err == nil {
+		defer cRows.Close()
+		for cRows.Next() {
+			var fid int64
+			var cnt int
+			if cRows.Scan(&fid, &cnt) == nil {
+				counts[fid] = cnt
+			}
+		}
+	}
+	for i := range out {
+		out[i].IndexedCount = counts[out[i].ID]
+	}
+	return out, nil
+}
+
+// ListFolderUIDs returns the set of already-indexed UIDs in a folder so historical rebaseline can skip them.
+func (s *Store) ListFolderUIDs(ctx context.Context, folderID int64) (map[uint32]struct{}, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT uid FROM messages WHERE folder_id=?`, folderID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[uint32]struct{})
+	for rows.Next() {
+		var u uint32
+		if err := rows.Scan(&u); err != nil {
+			return nil, err
+		}
+		out[u] = struct{}{}
 	}
 	return out, rows.Err()
 }
@@ -773,6 +822,28 @@ UPDATE messages_fts SET body_text = '' WHERE rowid IN (SELECT id FROM messages W
 	}
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM admin_sessions WHERE expires_at < ?`, time.Now().UTC().Format(time.RFC3339))
 	return nil
+}
+
+// DBStats reports SQLite database size, reclaimable free bytes, and key table counts.
+func (s *Store) DBStats(ctx context.Context) (DBStats, error) {
+	var st DBStats
+	var pageCount, pageSize, freeList int64
+	_ = s.db.QueryRowContext(ctx, `PRAGMA page_count`).Scan(&pageCount)
+	_ = s.db.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&pageSize)
+	_ = s.db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freeList)
+	st.DBBytes = pageCount * pageSize
+	st.FreeBytes = freeList * pageSize
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages`).Scan(&st.MessagesCount)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&st.EventsCount)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM deliveries`).Scan(&st.DeliveriesCount)
+	return st, nil
+}
+
+// Vacuum checkpoints WAL and compacts the SQLite file to reclaim freed pages.
+func (s *Store) Vacuum(ctx context.Context) error {
+	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	_, err := s.db.ExecContext(ctx, `VACUUM`)
+	return err
 }
 
 // ---------------- Events ----------------

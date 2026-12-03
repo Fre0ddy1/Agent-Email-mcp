@@ -3,7 +3,7 @@
     <div class="mm-page-header">
       <div>
         <h1 class="mm-page-title">系统设置</h1>
-        <p class="mm-page-subtitle">调整本地全文索引窗口、同步周期与事件保留时间，或修改后台登录密码</p>
+        <p class="mm-page-subtitle">调整本地全文索引窗口、同步周期与事件保留时间，维护 SQLite 存储或修改后台登录密码</p>
       </div>
     </div>
 
@@ -53,6 +53,28 @@
           </n-space>
         </template>
       </n-card>
+
+      <n-card title="数据库与存储维护" size="small">
+        <n-descriptions bordered :column="2" size="small" label-placement="left">
+          <n-descriptions-item label="SQLite 体积">{{ formatBytes(dbStats.db_bytes) }}</n-descriptions-item>
+          <n-descriptions-item label="可回收空间">{{ formatBytes(dbStats.free_bytes) }}</n-descriptions-item>
+          <n-descriptions-item label="索引邮件数">{{ dbStats.messages_count }}</n-descriptions-item>
+          <n-descriptions-item label="事件 / 投递记录">{{ dbStats.events_count }} / {{ dbStats.deliveries_count }}</n-descriptions-item>
+        </n-descriptions>
+        <div style="font-size: 12px; color: #6b7280; margin-top: 12px">
+          将按当前保留天数清理过期事件/投递及超期正文全文缓存，并执行 WAL Checkpoint 与 VACUUM 压缩数据库文件。
+        </div>
+        <template #footer>
+          <n-space justify="end">
+            <n-popconfirm placement="top-end" positive-text="确认清理" negative-text="取消" @positive-click="runCleanup">
+              <template #trigger>
+                <n-button secondary :loading="cleaning">立即清理与压缩 (VACUUM)</n-button>
+              </template>
+              确认立即清理过期事件并压缩 SQLite 数据库？
+            </n-popconfirm>
+          </n-space>
+        </template>
+      </n-card>
     </div>
   </div>
 </template>
@@ -60,11 +82,12 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useMessage } from 'naive-ui'
-import { apiRequest } from '../api'
+import { apiRequest, type DBStats } from '../api'
 
 const message = useMessage()
 const savingSettings = ref(false)
 const savingPwd = ref(false)
+const cleaning = ref(false)
 
 const settings = ref({
   index_days: 90,
@@ -74,14 +97,30 @@ const settings = ref({
   events_retention_days: 30
 })
 
+const dbStats = ref<DBStats>({
+  db_bytes: 0,
+  free_bytes: 0,
+  messages_count: 0,
+  events_count: 0,
+  deliveries_count: 0
+})
+
 const pwdForm = ref({
   current_password: '',
   new_password: ''
 })
 
+function formatBytes(n: number): string {
+  if (!n || n <= 0) return '0 B'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`
+}
+
 async function load() {
-  const res = await apiRequest<{ settings: typeof settings.value }>('/api/admin/settings')
+  const res = await apiRequest<{ settings: typeof settings.value; db_stats?: DBStats }>('/api/admin/settings')
   if (res.settings) settings.value = res.settings
+  if (res.db_stats) dbStats.value = res.db_stats
 }
 
 async function saveSettings() {
@@ -112,6 +151,19 @@ async function changePassword() {
     message.error(e instanceof Error ? e.message : '修改失败')
   } finally {
     savingPwd.value = false
+  }
+}
+
+async function runCleanup() {
+  cleaning.value = true
+  try {
+    const res = await apiRequest<{ ok: boolean; db_stats?: DBStats }>('/api/admin/maintenance/cleanup', { method: 'POST' })
+    if (res.db_stats) dbStats.value = res.db_stats
+    message.success('过期数据清理与数据库压缩已完成')
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : '清理失败')
+  } finally {
+    cleaning.value = false
   }
 }
 

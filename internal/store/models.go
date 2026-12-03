@@ -70,25 +70,36 @@ type Account struct {
 	LastError          string   `json:"last_error"`
 	LastSyncAt         string   `json:"last_sync_at"`
 	MessageCount       int      `json:"message_count"`
+	ServerMessages     int      `json:"server_messages"`
 	CreatedAt          string   `json:"created_at"`
 	UpdatedAt          string   `json:"updated_at"`
 }
 
 // Folder is the persisted representation of an IMAP folder.
 type Folder struct {
-	ID          int64    `json:"id"`
-	AccountID   string   `json:"account_id"`
-	Name        string   `json:"name"`
-	Delimiter   string   `json:"delimiter"`
-	SpecialUse  string   `json:"special_use"`
-	Attributes  []string `json:"attributes"`
-	UIDValidity uint32   `json:"uidvalidity"`
-	LastUID     uint32   `json:"last_uid"`
-	UIDNext     uint32   `json:"uidnext"`
-	NumMessages uint32   `json:"num_messages"`
-	NumUnseen   uint32   `json:"num_unseen"`
-	Baselined   bool     `json:"baselined"`
-	UpdatedAt   string   `json:"updated_at"`
+	ID           int64    `json:"id"`
+	AccountID    string   `json:"account_id"`
+	Name         string   `json:"name"`
+	Delimiter    string   `json:"delimiter"`
+	SpecialUse   string   `json:"special_use"`
+	Attributes   []string `json:"attributes"`
+	UIDValidity  uint32   `json:"uidvalidity"`
+	LastUID      uint32   `json:"last_uid"`
+	UIDNext      uint32   `json:"uidnext"`
+	NumMessages  uint32   `json:"num_messages"`
+	NumUnseen    uint32   `json:"num_unseen"`
+	IndexedCount int      `json:"indexed_count"`
+	Baselined    bool     `json:"baselined"`
+	UpdatedAt    string   `json:"updated_at"`
+}
+
+// DBStats summarizes SQLite database size and table row counts.
+type DBStats struct {
+	DBBytes         int64 `json:"db_bytes"`
+	FreeBytes       int64 `json:"free_bytes"`
+	MessagesCount   int64 `json:"messages_count"`
+	EventsCount     int64 `json:"events_count"`
+	DeliveriesCount int64 `json:"deliveries_count"`
 }
 
 // AttachmentRecord is a persisted attachment metadata row.

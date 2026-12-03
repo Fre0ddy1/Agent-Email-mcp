@@ -147,6 +147,11 @@ type FetchOpt struct {
 	MaxSnippetBytes int
 	BatchSize       int
 	MaxMessages     int
+	// SkipUIDs omits already-indexed UIDs before issuing IMAP FETCH (used for incremental rebaseline).
+	SkipUIDs map[uint32]struct{}
+	// OnBatch, if set, is invoked after each fetched batch so callers can persist progressively
+	// without buffering thousands of messages in memory. When set, FetchRecent may return nil metas.
+	OnBatch func(batch []MessageMeta, processed, total int) error
 }
 
 // SearchCriteria specifies remote IMAP SEARCH filters.

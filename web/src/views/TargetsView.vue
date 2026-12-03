@@ -77,7 +77,7 @@
 
 <script setup lang="ts">
 import { h, onMounted, ref } from 'vue'
-import { NButton, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
+import { NButton, NPopconfirm, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
 import { apiRequest, type WebhookTarget } from '../api'
 
 const message = useMessage()
@@ -203,7 +203,18 @@ const columns: DataTableColumns<WebhookTarget> = [
         default: () => [
           h(NButton, { size: 'small', secondary: true, onClick: () => testSend(row) }, { default: () => '测试发送' }),
           h(NButton, { size: 'small', secondary: true, onClick: () => openEdit(row) }, { default: () => '编辑' }),
-          h(NButton, { size: 'small', type: 'error', secondary: true, onClick: () => remove(row) }, { default: () => '删除' })
+          h(
+            NPopconfirm,
+            {
+              positiveText: '确认删除',
+              negativeText: '取消',
+              onPositiveClick: () => remove(row)
+            },
+            {
+              trigger: () => h(NButton, { size: 'small', type: 'error', secondary: true }, { default: () => '删除' }),
+              default: () => `确认删除 Webhook 目标「${row.name}」？`
+            }
+          )
         ]
       })
   }

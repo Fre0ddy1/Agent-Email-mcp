@@ -22,6 +22,7 @@ import (
 
 	"github.com/Fre0ddy1/Agent-Email-mcp/internal/config"
 	"github.com/Fre0ddy1/Agent-Email-mcp/internal/events"
+	"github.com/Fre0ddy1/Agent-Email-mcp/internal/logbuf"
 	"github.com/Fre0ddy1/Agent-Email-mcp/internal/notify"
 	"github.com/Fre0ddy1/Agent-Email-mcp/internal/policy"
 	"github.com/Fre0ddy1/Agent-Email-mcp/internal/provider"
@@ -58,6 +59,7 @@ type Server struct {
 	bus        *events.Bus
 	dispatcher *notify.Dispatcher
 	logger     *slog.Logger
+	logBuf     *logbuf.Buffer
 	startedAt  time.Time
 
 	loginMu   sync.Mutex
@@ -111,6 +113,11 @@ func (s *Server) SetDemoWebhookSecret(sec string) {
 	s.demoMu.Unlock()
 }
 
+// SetLogBuffer attaches an in-memory log ring buffer so the Admin UI can display recent runtime logs.
+func (s *Server) SetLogBuffer(buf *logbuf.Buffer) {
+	s.logBuf = buf
+}
+
 // EnsureAdminPassword initializes the admin password hash if not yet set.
 // Returns (generatedPlaintext, wasGenerated, error).
 func (s *Server) EnsureAdminPassword(ctx context.Context, configuredPwd string) (string, bool, error) {
@@ -148,6 +155,10 @@ func (s *Server) StartLiveBridge(ctx context.Context) {
 				"last_error": lastErr,
 			})
 			s.broadcastSSE("account_status", string(b))
+		})
+		s.syncer.SetProgressCallback(func(p syncer.SyncProgress) {
+			b, _ := json.Marshal(p)
+			s.broadcastSSE("sync_progress", string(b))
 		})
 	}
 	if s.bus != nil {
@@ -207,6 +218,15 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/admin/accounts/{id}/test", s.requireAuth(s.handleTestAccount))
 	mux.Handle("POST /api/admin/accounts/test-draft", s.requireAuth(s.handleTestDraftAccount))
 	mux.Handle("POST /api/admin/accounts/{id}/sync", s.requireAuth(s.handleTriggerSync))
+	mux.Handle("POST /api/admin/accounts/{id}/rebaseline", s.requireAuth(s.handleRebaselineAccount))
+	mux.Handle("GET /api/admin/accounts/{id}/folders", s.requireAuth(s.handleAccountFolders))
+	mux.Handle("POST /api/admin/accounts/{id}/test-send", s.requireAuth(s.handleTestSendAccount))
+
+	mux.Handle("GET /api/admin/messages", s.requireAuth(s.handleListMessages))
+	mux.Handle("GET /api/admin/messages/{id}", s.requireAuth(s.handleGetMessage))
+
+	mux.Handle("GET /api/admin/logs", s.requireAuth(s.handleListLogs))
+	mux.Handle("POST /api/admin/maintenance/cleanup", s.requireAuth(s.handleMaintenanceCleanup))
 
 	mux.Handle("GET /api/admin/tokens", s.requireAuth(s.handleListTokens))
 	mux.Handle("POST /api/admin/tokens", s.requireAuth(s.handleCreateToken))
@@ -392,12 +412,19 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stats, _ := s.store.Stats24h(r.Context())
+	dbStats, _ := s.store.DBStats(r.Context())
+	progress := map[string]syncer.SyncProgress{}
+	if s.syncer != nil {
+		progress = s.syncer.GetProgress()
+	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"accounts":  accs,
-		"stats":     stats,
-		"demo_mode": s.cfg.DemoMode,
+		"accounts":      accs,
+		"stats":         stats,
+		"db_stats":      dbStats,
+		"sync_progress": progress,
+		"demo_mode":     s.cfg.DemoMode,
 		"runtime": map[string]any{
 			"alloc_mb":   float64(ms.Alloc) / (1024 * 1024),
 			"sys_mb":     float64(ms.Sys) / (1024 * 1024),
@@ -442,7 +469,14 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": accs})
+	progress := map[string]syncer.SyncProgress{}
+	if s.syncer != nil {
+		progress = s.syncer.GetProgress()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"accounts":      accs,
+		"sync_progress": progress,
+	})
 }
 
 func (s *Server) handleSaveAccount(w http.ResponseWriter, r *http.Request) {
@@ -598,6 +632,245 @@ func (s *Server) handleTriggerSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleRebaselineAccount(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.syncer == nil {
+		writeError(w, http.StatusServiceUnavailable, "syncer unavailable")
+		return
+	}
+	var req struct {
+		Days    int      `json:"days"`    // 0 = configured index_days, -1 = all history, >0 = N days
+		Folders []string `json:"folders"` // optional subset; empty = INBOX + PollFolders
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
+	}
+	if err := s.syncer.TriggerRebaseline(r.Context(), id, req.Days, req.Folders); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "started": true})
+}
+
+func (s *Server) handleAccountFolders(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.GetAccount(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "account not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	refresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
+	folders, err := s.store.ListFolders(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if (refresh || len(folders) == 0) && s.syncer != nil {
+		fCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		defer cancel()
+		var live []provider.Folder
+		if serr := s.syncer.WithSession(fCtx, id, func(sess provider.Session) error {
+			var lerr error
+			live, lerr = sess.ListFolders(fCtx)
+			return lerr
+		}); serr == nil {
+			for _, lf := range live {
+				_, _ = s.store.UpsertFolder(r.Context(), store.Folder{
+					AccountID:  id,
+					Name:       lf.Name,
+					Delimiter:  lf.Delimiter,
+					SpecialUse: lf.SpecialUse,
+					Attributes: lf.Attributes,
+				})
+			}
+			if reloaded, lerr := s.store.ListFolders(r.Context(), id); lerr == nil {
+				folders = reloaded
+			}
+		} else if refresh {
+			writeError(w, http.StatusBadGateway, "刷新文件夹失败: "+serr.Error())
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"folders": folders})
+}
+
+func (s *Server) handleTestSendAccount(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.syncer == nil {
+		writeError(w, http.StatusServiceUnavailable, "syncer unavailable")
+		return
+	}
+	var req struct {
+		To string `json:"to"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+	}
+	prov, accCfg, err := s.syncer.ProviderFor(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "account not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	toAddr := strings.TrimSpace(req.To)
+	if toAddr == "" {
+		toAddr = accCfg.Email
+	}
+	sendCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	sent, err := prov.Send(sendCtx, provider.OutgoingMessage{
+		From:     provider.Address{Name: accCfg.DisplayName, Address: accCfg.Email},
+		To:       []provider.Address{{Address: toAddr}},
+		Subject:  "[MailMCP] SMTP 发信实测通知",
+		TextBody: fmt.Sprintf("这是一封来自 MailMCP 管理后台的 SMTP 发信测试邮件。\n\n账号：%s (%s)\n时间：%s\n\n收到本邮件说明 SMTP 发信链路正常。", accCfg.ID, accCfg.Email, time.Now().Format(time.RFC3339)),
+	})
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message_id": sent.MessageID, "to": toAddr})
+}
+
+// ---------------- Indexed Messages Browser ----------------
+
+func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var accIDs []string
+	if aid := strings.TrimSpace(q.Get("account_id")); aid != "" {
+		accIDs = []string{aid}
+	}
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 || limit > 50 {
+		limit = 30
+	}
+	var cursorID int64
+	if cur := strings.TrimSpace(q.Get("cursor")); cur != "" {
+		if id, err := store.ParseMessageID(cur); err == nil {
+			cursorID = id
+		}
+	}
+	var hasAtt *bool
+	if q.Get("has_attachment") == "1" || q.Get("has_attachment") == "true" {
+		v := true
+		hasAtt = &v
+	}
+	filter := store.MessageSearchFilter{
+		Query:         strings.TrimSpace(q.Get("q")),
+		AccountIDs:    accIDs,
+		Folder:        strings.TrimSpace(q.Get("folder")),
+		From:          strings.TrimSpace(q.Get("from")),
+		UnreadOnly:    q.Get("unread") == "1" || q.Get("unread") == "true",
+		HasAttachment: hasAtt,
+		Limit:         limit,
+		CursorID:      cursorID,
+	}
+	msgs, nextCursor, err := s.store.SearchMessages(r.Context(), filter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	nextStr := ""
+	if nextCursor > 0 {
+		nextStr = store.FormatMessageID(nextCursor)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages":    msgs,
+		"next_cursor": nextStr,
+	})
+}
+
+func (s *Server) handleGetMessage(w http.ResponseWriter, r *http.Request) {
+	rowID, err := store.ParseMessageID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	msg, err := s.store.GetMessage(r.Context(), rowID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "message not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	atts, _ := s.store.ListAttachments(r.Context(), msg.ID)
+
+	resp := map[string]any{
+		"message":     msg,
+		"attachments": atts,
+		"text_body":   msg.Snippet,
+		"html_body":   "",
+		"raw_headers": "",
+	}
+	if s.syncer != nil {
+		fCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		var parsed *provider.ParsedMessage
+		if ferr := s.syncer.WithSession(fCtx, msg.AccountID, func(sess provider.Session) error {
+			var perr error
+			parsed, perr = sess.FetchBody(fCtx, provider.MsgRef{
+				Folder:      msg.FolderName,
+				UIDValidity: msg.UIDValidity,
+				UID:         msg.UID,
+			})
+			return perr
+		}); ferr == nil && parsed != nil {
+			resp["text_body"] = parsed.TextBody
+			resp["html_body"] = parsed.HTMLBody
+			resp["raw_headers"] = parsed.RawHeaders
+			if len(atts) == 0 && len(parsed.Attachments) > 0 {
+				if uerr := s.store.UpsertAttachments(r.Context(), msg.ID, parsed.Attachments); uerr == nil {
+					if reloaded, rerr := s.store.ListAttachments(r.Context(), msg.ID); rerr == nil && len(reloaded) > 0 {
+						resp["attachments"] = reloaded
+					}
+				}
+			}
+		} else if ferr != nil {
+			resp["body_error"] = ferr.Error()
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// ---------------- Runtime Logs & Maintenance ----------------
+
+func (s *Server) handleListLogs(w http.ResponseWriter, r *http.Request) {
+	if s.logBuf == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"entries": []logbuf.Entry{}})
+		return
+	}
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 || limit > 300 {
+		limit = 150
+	}
+	entries := s.logBuf.List(q.Get("level"), q.Get("q"), limit)
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+func (s *Server) handleMaintenanceCleanup(w http.ResponseWriter, r *http.Request) {
+	all, _ := s.store.AllSettings(r.Context())
+	idxDays := parseIntOr(all["index_days"], config.DefaultIndexDays)
+	retDays := parseIntOr(all["events_retention_days"], config.DefaultRetentionDays)
+	if err := s.store.CleanupOldData(r.Context(), idxDays, retDays); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.store.Vacuum(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	dbStats, _ := s.store.DBStats(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "db_stats": dbStats})
 }
 
 // ---------------- Tokens ----------------
@@ -994,6 +1267,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	dbStats, _ := s.store.DBStats(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings": map[string]int{
 			"index_days":            parseIntOr(all["index_days"], config.DefaultIndexDays),
@@ -1002,6 +1276,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 			"poll_interval_seconds": parseIntOr(all["poll_interval_seconds"], config.DefaultPollIntervalS),
 			"events_retention_days": parseIntOr(all["events_retention_days"], config.DefaultRetentionDays),
 		},
+		"db_stats": dbStats,
 	})
 }
 

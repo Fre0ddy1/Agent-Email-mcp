@@ -58,12 +58,14 @@ const themeOverrides: GlobalThemeOverrides = {
 
 const menuOptions: MenuOption[] = [
   { label: '概览', key: 'overview' },
+  { label: '邮件索引', key: 'messages' },
   { label: '邮箱账号', key: 'accounts' },
   { label: 'Agent 与 Token', key: 'tokens' },
   { label: 'Webhook 目标', key: 'targets' },
   { label: '路由规则', key: 'rules' },
   { label: '事件与投递', key: 'events' },
   { label: '审计日志', key: 'audit' },
+  { label: '运行日志', key: 'logs' },
   { label: '系统设置', key: 'settings' }
 ]
 
