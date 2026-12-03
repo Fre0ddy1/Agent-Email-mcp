@@ -55,3 +55,47 @@ func TestBusWaitForMailReturnsEarly(t *testing.T) {
 		t.Fatalf("WaitForMail did not wake up on new event")
 	}
 }
+
+func TestBusEmptyAllowedAccountsFailClosed(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "ev_acl.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	bus := NewBus(st)
+	_, _, err = bus.Publish(ctx, "k-acl", 1, Event{
+		Type:    TypeMailReceived,
+		Account: AccountSummary{ID: "qq-main", Email: "u@qq.com", Provider: "qq"},
+		Message: &MessageSummary{ID: "m_1", Folder: "INBOX", Subject: "Secret"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty slice MUST fail closed and return 0 events
+	evs, err := bus.ListSince(ctx, 0, []string{}, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("empty allowedAccounts leaked %d events", len(evs))
+	}
+	evs2, _, err := bus.WaitForMail(ctx, 0, []string{}, 200*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs2) != 0 {
+		t.Fatalf("WaitForMail with empty allowedAccounts leaked %d events", len(evs2))
+	}
+
+	// Explicit wildcard "*" must still receive events
+	all, err := bus.ListSince(ctx, 0, []string{"*"}, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 {
+		t.Fatalf("expected 1 event for wildcard '*', got %d", len(all))
+	}
+}

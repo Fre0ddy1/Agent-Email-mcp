@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -61,8 +62,26 @@ type Server struct {
 	mcpServer *mcp.Server
 
 	sessMu     sync.RWMutex
-	sessOwners map[string]string // Mcp-Session-Id -> tokenID
+	sessOwners map[string]sessOwnerEntry // Mcp-Session-Id -> owner + lastSeen
+
+	authFailMu sync.Mutex
+	authFails  map[string][]time.Time // clientIP -> failed bearer timestamps
 }
+
+type sessOwnerEntry struct {
+	tokenID  string
+	lastSeen time.Time
+}
+
+const (
+	maxMCPRequestBytes   = 2 << 20 // 2 MiB max JSON-RPC request body
+	maxSessionEntries    = 4096
+	sessionOwnerTTL      = 24 * time.Hour
+	maxAuthFailsPer5Min  = 30
+	maxBatchMessageIDs   = 100
+	maxMessageBodyChars  = 200000
+	maxRemoteSearchLimit = 20
+)
 
 // New constructs the MCP Server and registers all tools and resources.
 func New(
@@ -87,7 +106,8 @@ func New(
 		signer:     signer,
 		cache:      cache,
 		logger:     logger,
-		sessOwners: make(map[string]string),
+		sessOwners: make(map[string]sessOwnerEntry),
+		authFails:  make(map[string][]time.Time),
 	}
 
 	s.mcpServer = mcp.NewServer(&mcp.Implementation{
@@ -146,10 +166,20 @@ func (s *Server) Handler() http.Handler {
 
 	bearerMW := auth.RequireBearerToken(s.verifyBearerToken, nil)
 
-	// Wrap /mcp with SafeLine SSE anti-buffering header + Bearer auth + session-owner guard
+	// Wrap /mcp with SafeLine SSE anti-buffering header + security headers + body size limit + auth rate limit + Bearer auth + session-owner guard
 	mcpEndpoint := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if s.isAuthRateLimited(r) {
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, "too many authentication failures", http.StatusTooManyRequests)
+			return
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxMCPRequestBytes)
+		}
 		if r.Host != "" && r.Header.Get("X-MailMCP-Host") == "" {
 			r.Header.Set("X-MailMCP-Host", r.Host)
 		}
@@ -165,14 +195,16 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-func (s *Server) verifyBearerToken(ctx context.Context, rawToken string, _ *http.Request) (*auth.TokenInfo, error) {
+func (s *Server) verifyBearerToken(ctx context.Context, rawToken string, r *http.Request) (*auth.TokenInfo, error) {
 	rawToken = strings.TrimSpace(rawToken)
 	if rawToken == "" {
+		s.recordAuthFailure(r)
 		return nil, auth.ErrInvalidToken
 	}
 	hash := policy.HashToken(rawToken)
 	tok, err := s.store.GetTokenByHash(ctx, hash)
 	if err != nil || !tok.Enabled {
+		s.recordAuthFailure(r)
 		return nil, auth.ErrInvalidToken
 	}
 	go s.store.TouchTokenUsed(context.Background(), tok.ID)
@@ -181,6 +213,73 @@ func (s *Server) verifyBearerToken(ctx context.Context, rawToken string, _ *http
 		Scopes:     tok.Tools,
 		Expiration: time.Now().Add(24 * time.Hour),
 	}, nil
+}
+
+func (s *Server) mcpClientIP(r *http.Request) string {
+	if r == nil {
+		return "unknown"
+	}
+	if s.cfg.TrustProxy {
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			return xri
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if p := strings.TrimSpace(parts[i]); p != "" {
+					return p
+				}
+			}
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func (s *Server) isAuthRateLimited(r *http.Request) bool {
+	ip := s.mcpClientIP(r)
+	cutoff := time.Now().Add(-5 * time.Minute)
+	s.authFailMu.Lock()
+	defer s.authFailMu.Unlock()
+	hits := s.authFails[ip]
+	kept := hits[:0]
+	for _, ts := range hits {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.authFails, ip)
+		return false
+	}
+	s.authFails[ip] = kept
+	return len(kept) >= maxAuthFailsPer5Min
+}
+
+func (s *Server) recordAuthFailure(r *http.Request) {
+	ip := s.mcpClientIP(r)
+	now := time.Now()
+	cutoff := now.Add(-5 * time.Minute)
+	s.authFailMu.Lock()
+	defer s.authFailMu.Unlock()
+	if len(s.authFails) > 512 {
+		for k, v := range s.authFails {
+			if len(v) == 0 || !v[len(v)-1].After(cutoff) {
+				delete(s.authFails, k)
+			}
+		}
+	}
+	hits := s.authFails[ip]
+	kept := hits[:0]
+	for _, ts := range hits {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	s.authFails[ip] = append(kept, now)
 }
 
 // sessionGuardMiddleware binds each Mcp-Session-Id to the authenticating token ID
@@ -193,13 +292,18 @@ func (s *Server) sessionGuardMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		if sid := r.Header.Get("Mcp-Session-Id"); sid != "" {
-			s.sessMu.RLock()
-			owner, ok := s.sessOwners[sid]
-			s.sessMu.RUnlock()
-			if ok && owner != info.UserID {
-				http.Error(w, "forbidden: session belongs to another token", http.StatusForbidden)
-				return
+			s.sessMu.Lock()
+			entry, ok := s.sessOwners[sid]
+			if ok {
+				if entry.tokenID != info.UserID {
+					s.sessMu.Unlock()
+					http.Error(w, "forbidden: session belongs to another token", http.StatusForbidden)
+					return
+				}
+				entry.lastSeen = time.Now()
+				s.sessOwners[sid] = entry
 			}
+			s.sessMu.Unlock()
 		}
 
 		// Capture response Mcp-Session-Id header when a new session is initialized
@@ -237,9 +341,28 @@ func (w *sessionCaptureWriter) recordSession() {
 	}
 	w.recorded = true
 	if sid := w.Header().Get("Mcp-Session-Id"); sid != "" {
+		now := time.Now()
 		w.srv.sessMu.Lock()
+		if len(w.srv.sessOwners) >= maxSessionEntries {
+			cutoff := now.Add(-sessionOwnerTTL)
+			var oldestKey string
+			var oldestTime time.Time
+			for k, v := range w.srv.sessOwners {
+				if v.lastSeen.Before(cutoff) {
+					delete(w.srv.sessOwners, k)
+					continue
+				}
+				if oldestKey == "" || v.lastSeen.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.lastSeen
+				}
+			}
+			if len(w.srv.sessOwners) >= maxSessionEntries && oldestKey != "" {
+				delete(w.srv.sessOwners, oldestKey)
+			}
+		}
 		if _, exists := w.srv.sessOwners[sid]; !exists {
-			w.srv.sessOwners[sid] = w.tokenID
+			w.srv.sessOwners[sid] = sessOwnerEntry{tokenID: w.tokenID, lastSeen: now}
 		}
 		w.srv.sessMu.Unlock()
 	}
@@ -294,18 +417,18 @@ func (s *Server) publicBaseURL(extra *mcp.RequestExtra) string {
 	if extra != nil && extra.Header != nil {
 		scheme := "http"
 		if s.cfg.TrustProxy {
-			if p := extra.Header.Get("X-Forwarded-Proto"); p != "" {
-				scheme = strings.Split(p, ",")[0]
+			if p := strings.ToLower(strings.TrimSpace(strings.Split(extra.Header.Get("X-Forwarded-Proto"), ",")[0])); p == "http" || p == "https" {
+				scheme = p
 			}
-			if h := extra.Header.Get("X-Forwarded-Host"); h != "" {
-				return fmt.Sprintf("%s://%s", strings.TrimSpace(scheme), strings.TrimSpace(strings.Split(h, ",")[0]))
+			if h := strings.TrimSpace(strings.Split(extra.Header.Get("X-Forwarded-Host"), ",")[0]); isValidHost(h) {
+				return fmt.Sprintf("%s://%s", scheme, h)
 			}
 		}
-		if h := extra.Header.Get("Host"); h != "" {
-			return fmt.Sprintf("%s://%s", strings.TrimSpace(scheme), strings.TrimSpace(h))
+		if h := strings.TrimSpace(extra.Header.Get("Host")); isValidHost(h) {
+			return fmt.Sprintf("%s://%s", scheme, h)
 		}
-		if h := extra.Header.Get("X-MailMCP-Host"); h != "" {
-			return fmt.Sprintf("%s://%s", strings.TrimSpace(scheme), strings.TrimSpace(h))
+		if h := strings.TrimSpace(extra.Header.Get("X-MailMCP-Host")); isValidHost(h) {
+			return fmt.Sprintf("%s://%s", scheme, h)
 		}
 	}
 	addr := s.cfg.MCPAddr
@@ -313,6 +436,16 @@ func (s *Server) publicBaseURL(extra *mcp.RequestExtra) string {
 		addr = "127.0.0.1" + addr
 	}
 	return "http://" + addr
+}
+
+func isValidHost(h string) bool {
+	if h == "" || len(h) > 255 {
+		return false
+	}
+	if strings.ContainsAny(h, " \t\r\n/\\?#@") {
+		return false
+	}
+	return true
 }
 
 // ---------------- Tools Registration ----------------
@@ -604,6 +737,9 @@ func (s *Server) registerTools() {
 		maxChars := in.MaxChars
 		if maxChars <= 0 {
 			maxChars = 20000
+		}
+		if maxChars > maxMessageBodyChars {
+			maxChars = maxMessageBodyChars
 		}
 		runes := []rune(body)
 		truncated := false
@@ -1125,6 +1261,9 @@ func (s *Server) registerResources() {
 		if err != nil {
 			return nil, err
 		}
+		if !s.policy.CanUseTool(tok, "get_events", false) {
+			return nil, policy.NewError(policy.CodePermissionDenied, "tool not permitted")
+		}
 		evs, err := s.bus.ListSince(ctx, 0, tok.Accounts, 50)
 		if err != nil {
 			return nil, err
@@ -1151,6 +1290,9 @@ func (s *Server) registerResources() {
 		tok, err := s.loadToken(ctx, req.Extra)
 		if err != nil {
 			return nil, err
+		}
+		if !s.policy.CanUseTool(tok, "search_messages", false) {
+			return nil, policy.NewError(policy.CodePermissionDenied, "tool not permitted")
 		}
 		uri := req.Params.URI
 		trimmed := strings.TrimPrefix(uri, "mail://accounts/")
@@ -1219,13 +1361,12 @@ func (s *Server) handleAttachmentDownload(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	ct := attMeta.ContentType
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
+	ct := safeAttachmentContentType(attMeta.ContentType)
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": attMeta.Filename}))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 
 	// Serve from disk LRU cache if present
 	if s.cache != nil {
@@ -1340,6 +1481,9 @@ func (s *Server) executeSend(ctx context.Context, tok store.TokenRecord, toolNam
 }
 
 func (s *Server) loadAndAuthorizeMessages(ctx context.Context, tok store.TokenRecord, ids []string, tool string, permanent bool) (map[string][]store.Message, error) {
+	if len(ids) > maxBatchMessageIDs {
+		return nil, policy.NewError(policy.CodeInvalidArgument, fmt.Sprintf("too many message ids (max %d)", maxBatchMessageIDs))
+	}
 	grouped := make(map[string][]store.Message)
 	accCache := make(map[string]store.Account)
 	for _, extID := range ids {
@@ -1405,10 +1549,29 @@ func (s *Server) resolveDestFolder(ctx context.Context, accountID, want string) 
 	return want
 }
 
+func safeAttachmentContentType(ct string) string {
+	base := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
+	if base == "" {
+		return "application/octet-stream"
+	}
+	switch base {
+	case "text/html", "application/xhtml+xml", "image/svg+xml",
+		"application/javascript", "text/javascript", "application/ecmascript",
+		"text/xml", "application/xml":
+		return "application/octet-stream"
+	}
+	return base
+}
+
 func (s *Server) remoteSearch(ctx context.Context, accountID, folder string, crit provider.SearchCriteria, limit int) ([]store.Message, error) {
+	if limit <= 0 || limit > maxRemoteSearchLimit {
+		limit = maxRemoteSearchLimit
+	}
+	searchCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
 	var out []store.Message
-	err := s.syncer.WithSession(ctx, accountID, func(sess provider.Session) error {
-		uids, err := sess.Search(ctx, folder, crit)
+	err := s.syncer.WithSession(searchCtx, accountID, func(sess provider.Session) error {
+		uids, err := sess.Search(searchCtx, folder, crit)
 		if err != nil {
 			return err
 		}
@@ -1418,21 +1581,24 @@ func (s *Server) remoteSearch(ctx context.Context, accountID, folder string, cri
 		if len(uids) > limit {
 			uids = uids[len(uids)-limit:]
 		}
-		fRec, err := s.store.GetFolderByName(ctx, accountID, folder)
+		fRec, err := s.store.GetFolderByName(searchCtx, accountID, folder)
 		if err != nil {
-			fRec, err = s.store.UpsertFolder(ctx, store.Folder{AccountID: accountID, Name: folder})
+			fRec, err = s.store.UpsertFolder(searchCtx, store.Folder{AccountID: accountID, Name: folder})
 			if err != nil {
 				return err
 			}
 		}
 		for _, uid := range uids {
-			pm, err := sess.FetchBody(ctx, provider.MsgRef{Folder: folder, UID: uid})
+			if searchCtx.Err() != nil {
+				break
+			}
+			pm, err := sess.FetchBody(searchCtx, provider.MsgRef{Folder: folder, UID: uid})
 			if err != nil {
 				continue
 			}
-			rowID, _, err := s.store.UpsertMessage(ctx, accountID, fRec.ID, pm.Meta)
+			rowID, _, err := s.store.UpsertMessage(searchCtx, accountID, fRec.ID, pm.Meta)
 			if err == nil {
-				if m, err := s.store.GetMessage(ctx, rowID); err == nil {
+				if m, err := s.store.GetMessage(searchCtx, rowID); err == nil {
 					out = append(out, m)
 				}
 			}

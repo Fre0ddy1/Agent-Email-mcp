@@ -176,8 +176,12 @@ func (b *Bus) Subscribe(buf int) (<-chan Event, func()) {
 	return ch, unsub
 }
 
-// ListSince returns persisted events with seq > cursor filtered by allowedAccounts (nil/empty or "*" means all).
+// ListSince returns persisted events with seq > cursor filtered by allowedAccounts.
+// An empty allowedAccounts slice denies all accounts (fail-closed); include "*" for all accounts.
 func (b *Bus) ListSince(ctx context.Context, cursor int64, allowedAccounts []string, limit int) ([]Event, error) {
+	if len(allowedAccounts) == 0 {
+		return []Event{}, nil
+	}
 	var accFilter []string
 	for _, a := range allowedAccounts {
 		if a == "*" {
@@ -204,6 +208,9 @@ func (b *Bus) ListSince(ctx context.Context, cursor int64, allowedAccounts []str
 
 // WaitForMail blocks until at least one event after cursor matching allowedAccounts arrives or timeout/ctx expires.
 func (b *Bus) WaitForMail(ctx context.Context, cursor int64, allowedAccounts []string, timeout time.Duration) ([]Event, int64, error) {
+	if len(allowedAccounts) == 0 {
+		return []Event{}, cursor, nil
+	}
 	if timeout <= 0 || timeout > 60*time.Second {
 		timeout = 60 * time.Second
 	}
@@ -253,7 +260,7 @@ func (b *Bus) WaitForMail(ctx context.Context, cursor int64, allowedAccounts []s
 
 func accountAllowed(accountID string, allowed []string) bool {
 	if len(allowed) == 0 {
-		return true
+		return false
 	}
 	for _, a := range allowed {
 		if a == "*" || a == accountID {

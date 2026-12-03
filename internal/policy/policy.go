@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/mail"
 	"path"
 	"strings"
 	"sync"
@@ -172,16 +173,25 @@ func (e *Engine) AuthorizeAccountTool(tok store.TokenRecord, acc store.Account, 
 	return nil
 }
 
-// CheckRecipients enforces optional recipient allowlist (glob patterns like "*@example.com" or "bob@qq.com").
+// CheckRecipients validates recipient address syntax and enforces optional recipient allowlist
+// (glob patterns like "*@example.com" or "bob@qq.com").
 func (e *Engine) CheckRecipients(tok store.TokenRecord, recipients []string) error {
-	if len(tok.RecipientAllowlist) == 0 {
-		return nil
-	}
 	for _, rcpt := range recipients {
-		addr := strings.ToLower(strings.TrimSpace(rcpt))
-		if addr == "" {
+		raw := strings.TrimSpace(rcpt)
+		if raw == "" {
 			continue
 		}
+		if strings.ContainsAny(raw, "\r\n") {
+			return NewError(CodeInvalidArgument, fmt.Sprintf("recipient %q contains invalid control characters", rcpt))
+		}
+		parsed, err := mail.ParseAddress(raw)
+		if err != nil || strings.TrimSpace(parsed.Address) == "" {
+			return NewError(CodeInvalidArgument, fmt.Sprintf("invalid recipient email address %q", rcpt))
+		}
+		if len(tok.RecipientAllowlist) == 0 {
+			continue
+		}
+		addr := strings.ToLower(strings.TrimSpace(parsed.Address))
 		allowed := false
 		for _, pat := range tok.RecipientAllowlist {
 			p := strings.ToLower(strings.TrimSpace(pat))

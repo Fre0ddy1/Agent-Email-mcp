@@ -145,7 +145,14 @@ func NewDispatcher(st *store.Store, sealer *secret.Sealer, bus *events.Bus, logg
 		store:       st,
 		sealer:      sealer,
 		bus:         bus,
-		client:      &http.Client{Timeout: DefaultHTTPTimeout},
+		client: &http.Client{
+			Timeout: DefaultHTTPTimeout,
+			// Never follow HTTP redirects on outbound webhooks so HMAC signatures and Bearer tokens
+			// cannot be leaked to redirect targets or bounced into internal addresses.
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		logger:      logger,
 		backoffs:    DefaultBackoffs,
 		maxAttempts: MaxAttempts,

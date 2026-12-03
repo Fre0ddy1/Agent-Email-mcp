@@ -133,12 +133,12 @@ func (h *teeHandler) Handle(ctx context.Context, r slog.Record) error {
 	}
 	for _, a := range h.attrs {
 		if a.Key != "" {
-			attrs[prefix+a.Key] = fmt.Sprint(a.Value.Resolve().Any())
+			attrs[prefix+a.Key] = redactAttrValue(a.Key, fmt.Sprint(a.Value.Resolve().Any()))
 		}
 	}
 	r.Attrs(func(a slog.Attr) bool {
 		if a.Key != "" {
-			attrs[prefix+a.Key] = fmt.Sprint(a.Value.Resolve().Any())
+			attrs[prefix+a.Key] = redactAttrValue(a.Key, fmt.Sprint(a.Value.Resolve().Any()))
 		}
 		return true
 	})
@@ -154,6 +154,19 @@ func (h *teeHandler) Handle(ctx context.Context, r slog.Record) error {
 		Attrs: attrs,
 	})
 	return err
+}
+
+func redactAttrValue(key, val string) string {
+	k := strings.ToLower(strings.TrimSpace(key))
+	for _, sensitive := range []string{"password", "passwd", "secret", "token", "authorization", "api_key", "apikey", "master_key", "cookie"} {
+		if k == sensitive || strings.HasSuffix(k, "_"+sensitive) {
+			if val == "" {
+				return ""
+			}
+			return "***"
+		}
+	}
+	return val
 }
 
 func (h *teeHandler) WithAttrs(attrs []slog.Attr) slog.Handler {

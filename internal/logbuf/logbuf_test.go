@@ -32,3 +32,21 @@ func TestBufferRingAndFilter(t *testing.T) {
 		t.Fatalf("expected attr query match for 126, got %+v", filtered)
 	}
 }
+
+func TestBufferRedactsSensitiveAttrs(t *testing.T) {
+	buf := New(10)
+	logger := slog.New(buf.Wrap(nil))
+	logger.Warn("init secret", "password", "supersecret", "token", "mm_12345", "api_key", "k999", "account", "qq")
+
+	entries := buf.List("", "", 5)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	attrs := entries[0].Attrs
+	if attrs["password"] != "***" || attrs["token"] != "***" || attrs["api_key"] != "***" {
+		t.Fatalf("sensitive fields not redacted: %+v", attrs)
+	}
+	if attrs["account"] != "qq" {
+		t.Fatalf("non-sensitive field modified: %+v", attrs)
+	}
+}

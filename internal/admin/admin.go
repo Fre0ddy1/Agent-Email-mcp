@@ -266,7 +266,12 @@ func (s *Server) Handler() http.Handler {
 
 	// Embedded Vue SPA static handler
 	mux.Handle("/", s.spaHandler())
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // ---------------- Auth & CSRF Middleware ----------------
@@ -278,6 +283,13 @@ func (s *Server) checkLoginRateLimit(r *http.Request) bool {
 
 	s.loginMu.Lock()
 	defer s.loginMu.Unlock()
+	if len(s.loginHits) > 512 {
+		for k, v := range s.loginHits {
+			if len(v) == 0 || !v[len(v)-1].After(cutoff) {
+				delete(s.loginHits, k)
+			}
+		}
+	}
 	hits := s.loginHits[ip]
 	kept := hits[:0]
 	for _, ts := range hits {
@@ -1496,8 +1508,18 @@ func sha256Hex(s string) string {
 
 func clientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			return xri
+		}
+		// Use the rightmost entry appended by the trusted reverse proxy (e.g. SafeLine/Nginx)
+		// rather than the leftmost client-supplied value which can be spoofed.
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			return strings.TrimSpace(strings.Split(xff, ",")[0])
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if p := strings.TrimSpace(parts[i]); p != "" {
+					return p
+				}
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

@@ -16,14 +16,14 @@ services:
       MAILMCP_MASTER_KEY: "${MAILMCP_MASTER_KEY:-}"
       # 首次启动管理员密码（留空则会生成随机密码并打印在容器日志中）
       MAILMCP_ADMIN_PASSWORD: "${MAILMCP_ADMIN_PASSWORD:-}"
-      # 经雷池反代对外暴露的公网根地址（用于生成附件签名下载链接）
+      # 经雷池反代对外暴露的公网根地址（公网开放 /mcp 时强烈建议显式填写，防止 Host 头漂移）
       MAILMCP_PUBLIC_BASE_URL: "${MAILMCP_PUBLIC_BASE_URL:-}"
       MAILMCP_TRUST_PROXY: "true"
       MAILMCP_LOG_LEVEL: "info"
     ports:
-      # MCP Streamable HTTP & 附件下载端口（建议由雷池 WAF 反代暴露 HTTPS）
+      # MCP Streamable HTTP & 附件下载端口（建议仅由雷池 WAF 反代暴露 HTTPS）
       - "8080:8080"
-      # 管理后台端口（建议仅在局域网或 VPN 内访问）
+      # 管理后台端口（严禁暴露至公网！建议按需改为 "127.0.0.1:8081:8081" 或仅在局域网/VPN 访问）
       - "8081:8081"
     volumes:
       - ./data:/data

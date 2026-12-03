@@ -139,22 +139,33 @@ func (c *DiskCache) Open(msgID int64, partID string) (*os.File, bool) {
 }
 
 // TeeAndStore streams src to dst while simultaneously caching it to disk, then evicts old entries if over maxBytes.
+// Uses unique temp files to avoid concurrent download races and skips disk caching if a single file exceeds maxBytes.
 func (c *DiskCache) TeeAndStore(msgID int64, partID string, src io.Reader, dst io.Writer) (int64, error) {
 	p := c.keyPath(msgID, partID)
-	tmp := p + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.CreateTemp(c.dir, "att-*.tmp")
 	if err != nil {
 		// Fall back to direct streaming without cache
 		return io.Copy(dst, src)
 	}
-	n, copyErr := io.Copy(io.MultiWriter(dst, f), src)
+	tmp := f.Name()
+	_ = f.Chmod(0o600)
+
+	cacheLimit := c.maxBytes
+	if cacheLimit > 100*1024*1024 {
+		cacheLimit = 100 * 1024 * 1024
+	}
+	lim := &cappedWriter{w: f, max: cacheLimit}
+	n, copyErr := io.Copy(io.MultiWriter(dst, lim), src)
 	closeErr := f.Close()
-	if copyErr != nil || closeErr != nil {
+	if copyErr != nil || closeErr != nil || lim.exceeded {
 		_ = os.Remove(tmp)
 		if copyErr != nil {
 			return n, copyErr
 		}
-		return n, closeErr
+		if closeErr != nil {
+			return n, closeErr
+		}
+		return n, nil
 	}
 	if err := os.Rename(tmp, p); err != nil {
 		_ = os.Remove(tmp)
@@ -164,12 +175,46 @@ func (c *DiskCache) TeeAndStore(msgID int64, partID string, src io.Reader, dst i
 	return n, nil
 }
 
-// Put writes a byte slice into cache.
+type cappedWriter struct {
+	w        io.Writer
+	written  int64
+	max      int64
+	exceeded bool
+}
+
+func (cw *cappedWriter) Write(p []byte) (int, error) {
+	if cw.exceeded {
+		return len(p), nil
+	}
+	if cw.max > 0 && cw.written+int64(len(p)) > cw.max {
+		cw.exceeded = true
+		return len(p), nil
+	}
+	n, err := cw.w.Write(p)
+	cw.written += int64(n)
+	return n, err
+}
+
+// Put writes a byte slice into cache atomically using a unique temp file.
 func (c *DiskCache) Put(msgID int64, partID string, data []byte) error {
+	if c.maxBytes > 0 && int64(len(data)) > c.maxBytes {
+		return nil
+	}
 	p := c.keyPath(msgID, partID)
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(c.dir, "att-*.tmp")
+	if err != nil {
 		return err
+	}
+	tmp := f.Name()
+	_ = f.Chmod(0o600)
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(tmp)
+		if werr != nil {
+			return werr
+		}
+		return cerr
 	}
 	if err := os.Rename(tmp, p); err != nil {
 		_ = os.Remove(tmp)

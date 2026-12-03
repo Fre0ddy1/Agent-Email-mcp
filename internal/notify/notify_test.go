@@ -179,3 +179,42 @@ func TestOpenClawAndCustomTemplates(t *testing.T) {
 		t.Fatalf("unexpected subj: %q", cBody["subj"])
 	}
 }
+
+func TestWebhookDoesNotFollowRedirects(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "redir.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var leaked atomic.Bool
+	evilDest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leaked.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilDest.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evilDest.URL, http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	sealer, _ := secret.New(bytes.Repeat([]byte("r"), 32))
+	encSec, _ := sealer.Seal("top-secret-token")
+	bus := events.NewBus(st)
+	disp := NewDispatcher(st, sealer, bus, nil)
+
+	code, _, err := disp.SendNow(ctx, store.WebhookTarget{
+		ID: "t1", Kind: "openclaw", URL: redirSrv.URL, SecretEnc: encSec, Enabled: true,
+	}, events.Event{EventID: "evt_redir_1", Type: events.TypeMailReceived})
+	if err != nil {
+		t.Fatalf("SendNow error: %v", err)
+	}
+	if code != http.StatusFound {
+		t.Fatalf("expected 302 (no redirect followed), got %d", code)
+	}
+	if leaked.Load() {
+		t.Fatalf("webhook dispatcher followed HTTP redirect and leaked request!")
+	}
+}

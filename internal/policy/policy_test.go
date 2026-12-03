@@ -69,3 +69,23 @@ func TestSendRateLimit(t *testing.T) {
 		t.Fatalf("expected quota reset after 1 hour, got %v", err)
 	}
 }
+
+func TestCheckRecipientsRejectsCRLFAndNormalizesDisplayName(t *testing.T) {
+	eng := NewEngine()
+	tok := store.TokenRecord{
+		Enabled:            true,
+		RecipientAllowlist: []string{"*@company.com"},
+	}
+	if err := eng.CheckRecipients(tok, []string{"Alice <alice@company.com>"}); err != nil {
+		t.Fatalf("expected display-name allowlisted recipient accepted, got %v", err)
+	}
+	if err := eng.CheckRecipients(tok, []string{"Alice <evil@outside.com>"}); ErrorCode(err) != CodePermissionDenied {
+		t.Fatalf("expected non-allowlisted display-name recipient denied, got %v", err)
+	}
+	if err := eng.CheckRecipients(tok, []string{"alice@company.com\r\nBcc: spy@evil.com"}); ErrorCode(err) != CodeInvalidArgument {
+		t.Fatalf("expected CRLF recipient rejected, got %v", err)
+	}
+	if err := eng.CheckRecipients(tok, []string{"not-an-email"}); ErrorCode(err) != CodeInvalidArgument {
+		t.Fatalf("expected malformed address rejected, got %v", err)
+	}
+}
