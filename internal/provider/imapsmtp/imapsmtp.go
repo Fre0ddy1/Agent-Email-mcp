@@ -601,6 +601,19 @@ func (s *imapSession) bindCancel(ctx context.Context) func() {
 	return func() { close(done) }
 }
 
+func (s *imapSession) Ping(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.client == nil {
+		return errors.New("imap session closed")
+	}
+	defer s.bindCancel(ctx)()
+	if err := s.client.Noop().Wait(); err != nil {
+		return fmt.Errorf("imap NOOP: %w", err)
+	}
+	return nil
+}
+
 func (s *imapSession) ListFolders(ctx context.Context) ([]provider.Folder, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1152,6 +1165,9 @@ func (s *imapSession) Search(ctx context.Context, folder string, c provider.Sear
 }
 
 func (s *imapSession) SetFlags(ctx context.Context, refs []provider.MsgRef, add, remove []string) error {
+	if len(refs) == 0 || (len(add) == 0 && len(remove) == 0) {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer s.bindCancel(ctx)()

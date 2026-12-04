@@ -213,6 +213,7 @@ type Provider interface {
 
 // Session represents an active mail operations connection.
 type Session interface {
+	Ping(ctx context.Context) error
 	ListFolders(ctx context.Context) ([]Folder, error)
 	FolderStatus(ctx context.Context, folder string) (Status, error)
 	FetchSince(ctx context.Context, folder string, afterUID uint32, opt FetchOpt) ([]MessageMeta, error)

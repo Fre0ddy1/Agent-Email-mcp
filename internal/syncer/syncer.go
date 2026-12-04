@@ -34,7 +34,7 @@ func defaultOptions() Options {
 		BackoffMax:       5 * time.Minute,
 		AuthRetryDelay:   30 * time.Minute,
 		IdleFallbackPoll: 0, // 0 => dynamically read settings["inbox_poll_seconds"] (default 60s)
-		OpsIdleTimeout:   5 * time.Minute,
+		OpsIdleTimeout:   60 * time.Second,
 		CleanupInterval:  24 * time.Hour,
 	}
 }
@@ -331,7 +331,13 @@ func (m *Manager) toProviderConfig(acc store.Account) (provider.AccountConfig, e
 }
 
 // WithSession runs fn with the account's pooled, serialized ops IMAP session.
+// If ctx carries no deadline, a 30-second safety deadline is automatically applied so callers never hang indefinitely.
 func (m *Manager) WithSession(ctx context.Context, accountID string, fn func(provider.Session) error) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	m.mu.Lock()
 	w, ok := m.workers[accountID]
 	m.mu.Unlock()
@@ -430,6 +436,7 @@ func (m *Manager) startWorker(acc store.Account) {
 		cancel:     cancel,
 		doneCh:     make(chan struct{}),
 		syncKickCh: make(chan struct{}, 1),
+		opsSem:     make(chan struct{}, 1),
 		lastStatus: acc.Status,
 	}
 	m.workers[acc.ID] = w
@@ -449,7 +456,7 @@ type accountWorker struct {
 
 	syncKickCh chan struct{}
 
-	opsMu      sync.Mutex
+	opsSem     chan struct{} // capacity-1 context-cancellable semaphore protecting opsSess/opsProv
 	opsSess    provider.Session
 	opsLastUse time.Time
 	opsProv    provider.Provider
@@ -476,10 +483,10 @@ func (w *accountWorker) stop() {
 }
 
 func (w *accountWorker) closeOpsSession() {
-	w.opsMu.Lock()
+	w.opsSem <- struct{}{}
 	sess := w.opsSess
 	w.opsSess = nil
-	w.opsMu.Unlock()
+	<-w.opsSem
 	w.sessRefMu.Lock()
 	w.activeSess = nil
 	w.sessRefMu.Unlock()
@@ -488,33 +495,85 @@ func (w *accountWorker) closeOpsSession() {
 	}
 }
 
-func (w *accountWorker) withOpsSession(ctx context.Context, fn func(provider.Session) error) error {
-	w.opsMu.Lock()
-	defer w.opsMu.Unlock()
-
-	if w.opsProv == nil {
-		cfg, err := w.mgr.toProviderConfig(w.acc)
-		if err != nil {
-			return err
-		}
-		prov, err := provider.Build(cfg)
-		if err != nil {
-			return err
-		}
-		w.opsProv = prov
+func (w *accountWorker) ensureOpsProviderLocked() (provider.Provider, error) {
+	if w.opsProv != nil {
+		return w.opsProv, nil
 	}
+	cfg, err := w.mgr.toProviderConfig(w.acc)
+	if err != nil {
+		return nil, err
+	}
+	prov, err := provider.Build(cfg)
+	if err != nil {
+		return nil, err
+	}
+	w.opsProv = prov
+	return prov, nil
+}
+
+// withDedicatedSession opens a fresh temporary IMAP session independent of w.opsSem so
+// long-running historical rebaselines never block interactive MCP tool calls (e.g. mark_messages).
+func (w *accountWorker) withDedicatedSession(ctx context.Context, fn func(provider.Session) error) error {
+	cfg, err := w.mgr.toProviderConfig(w.acc)
+	if err != nil {
+		return err
+	}
+	prov, err := provider.Build(cfg)
+	if err != nil {
+		return err
+	}
+	sess, err := prov.Connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+	return fn(sess)
+}
+
+func (w *accountWorker) withOpsSession(ctx context.Context, fn func(provider.Session) error) error {
+	select {
+	case w.opsSem <- struct{}{}:
+		defer func() { <-w.opsSem }()
+	case <-ctx.Done():
+		return fmt.Errorf("account %s IMAP session busy: %w", w.acc.ID, ctx.Err())
+	}
+
+	prov, err := w.ensureOpsProviderLocked()
+	if err != nil {
+		return err
+	}
+
+	reused := false
+	if w.opsSess != nil {
+		// Fast liveness probe before reusing a pooled socket so half-open NAT/server drops
+		// recover in <=3s instead of hanging until the full operation deadline.
+		pingCtx, pingCancel := context.WithTimeout(ctx, 3*time.Second)
+		pingErr := w.opsSess.Ping(pingCtx)
+		pingCancel()
+		if pingErr != nil {
+			_ = w.opsSess.Close()
+			w.opsSess = nil
+			w.sessRefMu.Lock()
+			w.activeSess = nil
+			w.sessRefMu.Unlock()
+		} else {
+			reused = true
+		}
+	}
+
 	if w.opsSess == nil {
-		sess, err := w.opsProv.Connect(ctx)
-		if err != nil {
-			return err
+		sess, derr := prov.Connect(ctx)
+		if derr != nil {
+			return derr
 		}
 		w.opsSess = sess
 		w.sessRefMu.Lock()
 		w.activeSess = sess
 		w.sessRefMu.Unlock()
 	}
+
 	w.opsLastUse = time.Now()
-	err := fn(w.opsSess)
+	err = fn(w.opsSess)
 	if err != nil {
 		// Drop session on error so next call establishes a fresh connection
 		_ = w.opsSess.Close()
@@ -522,6 +581,28 @@ func (w *accountWorker) withOpsSession(ctx context.Context, fn func(provider.Ses
 		w.sessRefMu.Lock()
 		w.activeSess = nil
 		w.sessRefMu.Unlock()
+
+		// If the reused socket died mid-command while ctx still has budget, transparently reconnect & retry once.
+		if reused && ctx.Err() == nil && !errors.Is(err, provider.ErrAuthFailed) {
+			sess, derr := prov.Connect(ctx)
+			if derr != nil {
+				return err
+			}
+			w.opsSess = sess
+			w.sessRefMu.Lock()
+			w.activeSess = sess
+			w.sessRefMu.Unlock()
+			w.opsLastUse = time.Now()
+			if retryErr := fn(w.opsSess); retryErr != nil {
+				_ = w.opsSess.Close()
+				w.opsSess = nil
+				w.sessRefMu.Lock()
+				w.activeSess = nil
+				w.sessRefMu.Unlock()
+				return retryErr
+			}
+			return nil
+		}
 	}
 	return err
 }
@@ -572,9 +653,9 @@ func (w *accountWorker) run() {
 		w.setStatus("auth_error", err.Error(), false)
 		return
 	}
-	w.opsMu.Lock()
+	w.opsSem <- struct{}{}
 	w.opsProv = prov
-	w.opsMu.Unlock()
+	<-w.opsSem
 
 	// Background goroutine to close idle ops session after OpsIdleTimeout
 	go w.opsReaperLoop()
@@ -733,14 +814,21 @@ func (w *accountWorker) opsReaperLoop() {
 		case <-w.ctx.Done():
 			return
 		case <-ticker.C:
-			w.opsMu.Lock()
-			if w.opsSess != nil && time.Since(w.opsLastUse) >= timeout {
-				sess := w.opsSess
-				w.opsSess = nil
-				w.opsMu.Unlock()
-				_ = sess.Close()
-			} else {
-				w.opsMu.Unlock()
+			select {
+			case w.opsSem <- struct{}{}:
+				if w.opsSess != nil && time.Since(w.opsLastUse) >= timeout {
+					sess := w.opsSess
+					w.opsSess = nil
+					w.sessRefMu.Lock()
+					w.activeSess = nil
+					w.sessRefMu.Unlock()
+					<-w.opsSem
+					_ = sess.Close()
+				} else {
+					<-w.opsSem
+				}
+			default:
+				// Ops session is actively in use; skip reap this tick
 			}
 		}
 	}
@@ -874,9 +962,14 @@ func (w *accountWorker) syncFolderWithDays(ctx context.Context, folderName strin
 			return nil
 		}
 
-		// Per-batch timeouts (45s each) are enforced inside FetchRecent; allow generous overall budget for large mailboxes
+		// Per-batch timeouts (45s each) are enforced inside FetchRecent; allow generous overall budget for large mailboxes.
+		// Historical rebaseline uses a dedicated session so interactive MCP calls (mark_messages/get_message) are never blocked.
 		fetchCtx, fetchCancel := context.WithTimeout(ctx, 20*time.Minute)
-		err := w.withOpsSession(fetchCtx, func(sess provider.Session) error {
+		runFetch := w.withOpsSession
+		if mode == "rebaseline" {
+			runFetch = w.withDedicatedSession
+		}
+		err := runFetch(fetchCtx, func(sess provider.Session) error {
 			metas, ferr := sess.FetchRecent(fetchCtx, folderName, since, opt)
 			// Backwards-compatible fallback if a custom Provider ignores OnBatch and returns metas directly
 			if len(metas) > 0 && indexedNew == 0 {

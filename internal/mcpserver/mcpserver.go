@@ -335,6 +335,10 @@ func (w *sessionCaptureWriter) Flush() {
 	}
 }
 
+func (w *sessionCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *sessionCaptureWriter) recordSession() {
 	if w.recorded {
 		return
@@ -703,15 +707,17 @@ func (s *Server) registerTools() {
 		}
 
 		var parsed *provider.ParsedMessage
-		err = s.syncer.WithSession(ctx, acc.ID, func(sess provider.Session) error {
+		opCtx, opCancel := context.WithTimeout(ctx, 30*time.Second)
+		err = s.syncer.WithSession(opCtx, acc.ID, func(sess provider.Session) error {
 			var ferr error
-			parsed, ferr = sess.FetchBody(ctx, provider.MsgRef{
+			parsed, ferr = sess.FetchBody(opCtx, provider.MsgRef{
 				Folder:      msg.FolderName,
 				UIDValidity: msg.UIDValidity,
 				UID:         msg.UID,
 			})
 			return ferr
 		})
+		opCancel()
 		if err != nil {
 			return nil, getMsgOut{}, policy.NewError(policy.CodeUpstreamError, err.Error())
 		}
@@ -960,9 +966,11 @@ func (s *Server) registerTools() {
 		updated := 0
 		for accID, msgs := range grouped {
 			refs := toRefs(msgs)
-			err = s.syncer.WithSession(ctx, accID, func(sess provider.Session) error {
-				return sess.SetFlags(ctx, refs, add, remove)
+			opCtx, opCancel := context.WithTimeout(ctx, 30*time.Second)
+			err = s.syncer.WithSession(opCtx, accID, func(sess provider.Session) error {
+				return sess.SetFlags(opCtx, refs, add, remove)
 			})
+			opCancel()
 			s.audit(ctx, tok, "mark_messages", accID, fmt.Sprintf("count=%d add=%v rem=%v", len(msgs), add, remove), err)
 			if err != nil {
 				return nil, opOut{}, policy.NewError(policy.CodeUpstreamError, err.Error())
@@ -1001,9 +1009,11 @@ func (s *Server) registerTools() {
 		for accID, msgs := range grouped {
 			dest := s.resolveDestFolder(ctx, accID, in.DestinationFolder)
 			refs := toRefs(msgs)
-			err = s.syncer.WithSession(ctx, accID, func(sess provider.Session) error {
-				return sess.Move(ctx, refs, dest)
+			opCtx, opCancel := context.WithTimeout(ctx, 30*time.Second)
+			err = s.syncer.WithSession(opCtx, accID, func(sess provider.Session) error {
+				return sess.Move(opCtx, refs, dest)
 			})
+			opCancel()
 			s.audit(ctx, tok, "move_messages", accID, fmt.Sprintf("count=%d dest=%s", len(msgs), dest), err)
 			if err != nil {
 				return nil, opOut{}, policy.NewError(policy.CodeUpstreamError, err.Error())
@@ -1045,16 +1055,18 @@ func (s *Server) registerTools() {
 		deleted := 0
 		for accID, msgs := range grouped {
 			refs := toRefs(msgs)
+			opCtx, opCancel := context.WithTimeout(ctx, 30*time.Second)
 			if in.Permanent {
-				err = s.syncer.WithSession(ctx, accID, func(sess provider.Session) error {
-					return sess.PermanentDelete(ctx, refs)
+				err = s.syncer.WithSession(opCtx, accID, func(sess provider.Session) error {
+					return sess.PermanentDelete(opCtx, refs)
 				})
 			} else {
 				trash := s.resolveDestFolder(ctx, accID, "Trash")
-				err = s.syncer.WithSession(ctx, accID, func(sess provider.Session) error {
-					return sess.Move(ctx, refs, trash)
+				err = s.syncer.WithSession(opCtx, accID, func(sess provider.Session) error {
+					return sess.Move(opCtx, refs, trash)
 				})
 			}
+			opCancel()
 			s.audit(ctx, tok, "delete_messages", accID, fmt.Sprintf("count=%d permanent=%v", len(msgs), in.Permanent), err)
 			if err != nil {
 				return nil, deleteOut{}, policy.NewError(policy.CodeUpstreamError, err.Error())
@@ -1378,8 +1390,10 @@ func (s *Server) handleAttachmentDownload(w http.ResponseWriter, r *http.Request
 	}
 
 	// Stream from IMAP and populate cache
-	err = s.syncer.WithSession(r.Context(), msg.AccountID, func(sess provider.Session) error {
-		rc, _, oerr := sess.OpenAttachment(r.Context(), provider.MsgRef{
+	dlCtx, dlCancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer dlCancel()
+	err = s.syncer.WithSession(dlCtx, msg.AccountID, func(sess provider.Session) error {
+		rc, _, oerr := sess.OpenAttachment(dlCtx, provider.MsgRef{
 			Folder:      msg.FolderName,
 			UIDValidity: msg.UIDValidity,
 			UID:         msg.UID,
@@ -1408,8 +1422,10 @@ func (s *Server) readAttachmentBytes(ctx context.Context, msg store.Message, par
 		}
 	}
 	var buf bytes.Buffer
-	err := s.syncer.WithSession(ctx, msg.AccountID, func(sess provider.Session) error {
-		rc, _, oerr := sess.OpenAttachment(ctx, provider.MsgRef{
+	opCtx, opCancel := context.WithTimeout(ctx, 45*time.Second)
+	defer opCancel()
+	err := s.syncer.WithSession(opCtx, msg.AccountID, func(sess provider.Session) error {
+		rc, _, oerr := sess.OpenAttachment(opCtx, provider.MsgRef{
 			Folder:      msg.FolderName,
 			UIDValidity: msg.UIDValidity,
 			UID:         msg.UID,
@@ -1462,7 +1478,9 @@ func (s *Server) executeSend(ctx context.Context, tok store.TokenRecord, toolNam
 		return "", policy.NewError(policy.CodeUpstreamError, err.Error())
 	}
 	msg.From = provider.Address{Name: cfg.DisplayName, Address: cfg.Email}
-	res, err := prov.Send(ctx, msg)
+	sendCtx, sendCancel := context.WithTimeout(ctx, 30*time.Second)
+	res, err := prov.Send(sendCtx, msg)
+	sendCancel()
 	s.audit(ctx, tok, toolName, accountID, fmt.Sprintf("to=%v subj=%q msg_id=%s", allRcpts, msg.Subject, res.MessageID), err)
 	if err != nil {
 		return "", policy.NewError(policy.CodeUpstreamError, err.Error())
@@ -1472,9 +1490,11 @@ func (s *Server) executeSend(ctx context.Context, tok store.TokenRecord, toolNam
 	if cfg.SaveSentCopy && len(res.Raw) > 0 {
 		sentFolder := s.resolveDestFolder(ctx, accountID, "Sent")
 		if sentFolder != "" {
-			_ = s.syncer.WithSession(ctx, accountID, func(sess provider.Session) error {
-				return sess.Append(ctx, sentFolder, res.Raw, []string{`\Seen`})
+			appCtx, appCancel := context.WithTimeout(ctx, 20*time.Second)
+			_ = s.syncer.WithSession(appCtx, accountID, func(sess provider.Session) error {
+				return sess.Append(appCtx, sentFolder, res.Raw, []string{`\Seen`})
 			})
+			appCancel()
 		}
 	}
 	return res.MessageID, nil
